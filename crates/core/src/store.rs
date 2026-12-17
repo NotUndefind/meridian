@@ -60,6 +60,9 @@ pub struct Store {
     dir: PathBuf,
     connections: Vec<ConnectionConfig>,
     groups: Vec<Group>,
+    /// Vrai si le fichier existant est illisible et n'a pas pu être sauvegardé :
+    /// `save` refuse alors d'écraser les données de l'utilisateur.
+    backup_failed: bool,
 }
 
 /// Dossier de données de l'application.
@@ -74,20 +77,29 @@ fn new_id() -> String {
 }
 
 impl Store {
-    /// N'échoue jamais : fichier absent → store vide ; illisible → store vide
-    /// et copie du contenu d'origine dans `connections.json.bak`.
+    /// N'échoue jamais : fichier absent → store vide ; illisible ou corrompu → store
+    /// vide et copie du fichier d'origine dans `connections.json.bak` (si la copie
+    /// échoue, `save` refusera d'écraser l'original).
     pub fn load(dir: &Path) -> Store {
-        let mut store = Store { dir: dir.to_path_buf(), connections: vec![], groups: vec![] };
-        let Ok(raw) = std::fs::read_to_string(dir.join(FILE_NAME)) else {
-            return store;
+        let mut store = Store {
+            dir: dir.to_path_buf(),
+            connections: vec![],
+            groups: vec![],
+            backup_failed: false,
         };
-        match serde_json::from_str::<FileContent>(&raw) {
-            Ok(content) => {
+        let path = dir.join(FILE_NAME);
+        let parsed = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return store,
+            Ok(raw) => serde_json::from_slice::<FileContent>(&raw).ok(),
+            Err(_) => None,
+        };
+        match parsed {
+            Some(content) => {
                 store.connections = content.connections;
                 store.groups = content.groups;
             }
-            Err(_) => {
-                let _ = std::fs::write(dir.join(format!("{FILE_NAME}.bak")), raw);
+            None => {
+                store.backup_failed = std::fs::copy(&path, dir.join(format!("{FILE_NAME}.bak"))).is_err();
             }
         }
         store
@@ -146,6 +158,11 @@ impl Store {
 
     /// Écriture atomique : fichier `.tmp` puis rename.
     pub fn save(&self) -> Result<()> {
+        if self.backup_failed {
+            return Err(CoreError::Corrupt(format!(
+                "{FILE_NAME} est illisible et n'a pas pu être sauvegardé : sauvegarde annulée pour ne pas écraser vos données"
+            )));
+        }
         let io = |e: std::io::Error| CoreError::Io(e.to_string());
         std::fs::create_dir_all(&self.dir).map_err(io)?;
         let content = FileContent {
@@ -248,5 +265,29 @@ mod tests {
         assert_eq!(s.connections()[0].engine, Engine::Postgres);
         assert_eq!(s.connections()[0].port, Some(5432));
         assert!(!d.path().join("connections.json.bak").exists());
+    }
+
+    #[test]
+    fn non_utf8_file_is_backed_up_byte_for_byte() {
+        let d = tempdir();
+        let bytes = vec![0xff, 0xfe, 0x00, 0x80];
+        std::fs::write(d.path().join("connections.json"), &bytes).unwrap();
+        let s = Store::load(d.path());
+        assert!(s.connections().is_empty());
+        assert_eq!(std::fs::read(d.path().join("connections.json.bak")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_when_backup_failed() {
+        let d = tempdir();
+        std::fs::write(d.path().join("connections.json"), "{ pas du json").unwrap();
+        // Un dossier à la place du .bak fait échouer la copie de sauvegarde.
+        std::fs::create_dir(d.path().join("connections.json.bak")).unwrap();
+        let s = Store::load(d.path());
+        assert!(matches!(s.save(), Err(CoreError::Corrupt(_))));
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("connections.json")).unwrap(),
+            "{ pas du json"
+        );
     }
 }
