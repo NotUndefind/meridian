@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -19,6 +21,7 @@ use crate::store::ConnectionConfig;
 const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATABASE: &str = "postgres";
 const APPLICATION_NAME: &str = "Meridian";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Au-delà de ce nombre de lignes estimé, `count` renvoie l'estimation du moteur.
 const ESTIMATE_THRESHOLD: f64 = 1_000_000.0;
 
@@ -26,9 +29,19 @@ pub struct PostgresDriver {
     /// Paramètres de connexion, sans la base (choisie à chaque client).
     config: tokio_postgres::Config,
     ssl: bool,
+    /// `hôte:port`, cité dans les erreurs de connexion.
+    address: String,
+    connect_timeout: Duration,
     initial_db: String,
-    /// Un client par base, créé à la demande.
-    clients: Mutex<HashMap<String, Arc<Client>>>,
+    clients: Pool<Client>,
+}
+
+/// Usage d'un client : `count` a le sien, pour qu'un `COUNT(*)` lent ne bloque
+/// pas l'affichage des pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Purpose {
+    Browse,
+    Count,
 }
 
 impl PostgresDriver {
@@ -36,11 +49,23 @@ impl PostgresDriver {
         cfg: &ConnectionConfig,
         password: Option<String>,
     ) -> Result<PostgresDriver> {
+        Self::connect_with_timeout(cfg, password, CONNECT_TIMEOUT).await
+    }
+
+    async fn connect_with_timeout(
+        cfg: &ConnectionConfig,
+        password: Option<String>,
+        connect_timeout: Duration,
+    ) -> Result<PostgresDriver> {
+        let host = cfg.host.as_deref().unwrap_or("localhost");
+        let port = cfg.port.unwrap_or(DEFAULT_PORT);
         let mut config = tokio_postgres::Config::new();
         config
-            .host(cfg.host.as_deref().unwrap_or("localhost"))
-            .port(cfg.port.unwrap_or(DEFAULT_PORT))
-            .application_name(APPLICATION_NAME);
+            .host(host)
+            .port(port)
+            .application_name(APPLICATION_NAME)
+            .connect_timeout(connect_timeout)
+            .keepalives(true);
         if let Some(user) = &cfg.user {
             config.user(user);
         }
@@ -54,34 +79,46 @@ impl PostgresDriver {
         let driver = PostgresDriver {
             config,
             ssl: cfg.ssl,
+            address: format!("{host}:{port}"),
+            connect_timeout,
             initial_db: initial_db.clone(),
-            clients: Mutex::new(HashMap::new()),
+            clients: Pool::default(),
         };
-        driver.client(&initial_db).await?;
+        driver.client(&initial_db, Purpose::Browse).await?;
         Ok(driver)
     }
 
-    /// Client de la base `db` ; recréé s'il a été fermé (serveur redémarré, session coupée…).
-    async fn client(&self, db: &str) -> Result<Arc<Client>> {
-        let mut clients = self.clients.lock().await;
-        if let Some(c) = clients.get(db) {
-            if !c.is_closed() {
-                return Ok(Arc::clone(c));
-            }
-        }
-        let client = Arc::new(self.open(db).await?);
-        clients.insert(db.to_string(), Arc::clone(&client));
-        Ok(client)
-    }
-
-    async fn client_for(&self, t: &TableRef) -> Result<Arc<Client>> {
-        self.client(t.database.as_deref().unwrap_or(&self.initial_db))
+    /// Client de la base `db` pour `purpose` ; recréé s'il a été fermé
+    /// (serveur redémarré, session coupée…).
+    async fn client(&self, db: &str, purpose: Purpose) -> Result<Arc<Client>> {
+        self.clients
+            .get_or_open((db.to_string(), purpose), || self.open(db))
             .await
     }
 
+    async fn client_for(&self, t: &TableRef, purpose: Purpose) -> Result<Arc<Client>> {
+        self.client(t.database.as_deref().unwrap_or(&self.initial_db), purpose)
+            .await
+    }
+
+    /// Ouvre un client ; l'ensemble (TCP, TLS, authentification, `SET`) est
+    /// borné par `connect_timeout`.
     async fn open(&self, db: &str) -> Result<Client> {
+        tokio::time::timeout(self.connect_timeout, self.open_untimed(db))
+            .await
+            .map_err(|_| {
+                CoreError::Connection(format!(
+                    "Délai de connexion dépassé ({} s) pour {}",
+                    self.connect_timeout.as_secs_f32(),
+                    self.address
+                ))
+            })?
+    }
+
+    async fn open_untimed(&self, db: &str) -> Result<Client> {
         let mut config = self.config.clone();
         config.dbname(db);
+        let conn_err = |e| connection_err(&self.address, e);
         let client = if self.ssl {
             let tls = native_tls::TlsConnector::new()
                 .map_err(|e| CoreError::Connection(format!("TLS indisponible : {e}")))?;
@@ -89,18 +126,69 @@ impl PostgresDriver {
             let (client, conn) = config
                 .connect(postgres_native_tls::MakeTlsConnector::new(tls))
                 .await
-                .map_err(connection_err)?;
+                .map_err(conn_err)?;
             tokio::spawn(conn);
             client
         } else {
-            let (client, conn) = config.connect(NoTls).await.map_err(connection_err)?;
+            let (client, conn) = config.connect(NoTls).await.map_err(conn_err)?;
             tokio::spawn(conn);
             client
         };
         client
             .batch_execute("SET DateStyle = 'ISO, YMD'; SET extra_float_digits = 3")
             .await
-            .map_err(connection_err)?;
+            .map_err(conn_err)?;
+        Ok(client)
+    }
+}
+
+/// Client réutilisable tant qu'il n'est pas fermé.
+trait Reusable {
+    fn is_closed(&self) -> bool;
+}
+
+impl Reusable for Client {
+    fn is_closed(&self) -> bool {
+        Client::is_closed(self)
+    }
+}
+
+type Slot<C> = Arc<Mutex<Option<Arc<C>>>>;
+
+/// Clients ouverts à la demande, un par (base, usage). Chaque entrée a son
+/// propre verrou : une ouverture lente ne bloque que les appels sur la même entrée.
+struct Pool<C> {
+    slots: std::sync::Mutex<HashMap<(String, Purpose), Slot<C>>>,
+}
+
+impl<C> Default for Pool<C> {
+    fn default() -> Self {
+        Pool {
+            slots: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<C: Reusable> Pool<C> {
+    async fn get_or_open<F, Fut>(&self, key: (String, Purpose), open: F) -> Result<Arc<C>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<C>>,
+    {
+        let slot = {
+            // Verrou de la table tenu sans aucun `.await`.
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(slots.entry(key).or_default())
+        };
+        let mut slot = slot.lock().await;
+        if let Some(c) = slot.as_ref().filter(|c| !c.is_closed()) {
+            return Ok(Arc::clone(c));
+        }
+        let client = Arc::new(open().await?);
+        *slot = Some(Arc::clone(&client));
         Ok(client)
     }
 }
@@ -113,8 +201,12 @@ fn server_message(e: &tokio_postgres::Error) -> String {
     }
 }
 
-fn connection_err(e: tokio_postgres::Error) -> CoreError {
-    CoreError::Connection(server_message(&e))
+/// Erreur du serveur telle quelle ; erreur réseau préfixée par `hôte:port`.
+fn connection_err(address: &str, e: tokio_postgres::Error) -> CoreError {
+    match e.as_db_error() {
+        Some(db) => CoreError::Connection(db.message().to_string()),
+        None => CoreError::Connection(format!("{address} : {e}")),
+    }
 }
 
 fn query_err(e: tokio_postgres::Error) -> CoreError {
@@ -128,7 +220,7 @@ impl Driver for PostgresDriver {
     }
 
     async fn databases(&self) -> Result<Vec<String>> {
-        let client = self.client(&self.initial_db).await?;
+        let client = self.client(&self.initial_db, Purpose::Browse).await?;
         let rows = client
             .query(
                 "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate \
@@ -143,7 +235,7 @@ impl Driver for PostgresDriver {
     async fn objects(&self, database: &str) -> Result<Vec<SchemaObjects>> {
         const USER_SCHEMA: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema') \
              AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%'";
-        let client = self.client(database).await?;
+        let client = self.client(database, Purpose::Browse).await?;
         let schemas = client
             .query(
                 &format!(
@@ -195,7 +287,7 @@ impl Driver for PostgresDriver {
     }
 
     async fn page(&self, q: &PageQuery) -> Result<Page> {
-        let client = self.client_for(&q.table).await?;
+        let client = self.client_for(&q.table, Purpose::Browse).await?;
         let stmt = client
             .prepare(&format!(
                 "SELECT * FROM {}",
@@ -264,7 +356,7 @@ impl Driver for PostgresDriver {
     }
 
     async fn count(&self, t: &TableRef) -> Result<RowCount> {
-        let client = self.client_for(t).await?;
+        let client = self.client_for(t, Purpose::Count).await?;
         let estimate: Option<f64> = client
             .query_opt(
                 "SELECT reltuples::float8 FROM pg_class WHERE oid = to_regclass($1)",
@@ -502,6 +594,112 @@ mod tests {
                 text: "1 day".into()
             }
         );
+    }
+
+    struct Fake {
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            Fake {
+                closed: false.into(),
+            }
+        }
+    }
+
+    impl Reusable for Fake {
+        fn is_closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn key(db: &str, purpose: Purpose) -> (String, Purpose) {
+        (db.to_string(), purpose)
+    }
+
+    #[tokio::test]
+    async fn slow_open_does_not_block_other_clients() {
+        let pool = Arc::new(Pool::<Fake>::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let stuck = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.get_or_open(key("a", Purpose::Browse), || async move {
+                    started_tx.send(()).unwrap();
+                    std::future::pending::<Result<Fake>>().await
+                })
+                .await
+            }
+        });
+        started_rx.await.unwrap();
+        // Autre base, et même base pour `count` : aucun n'attend l'ouverture bloquée.
+        for k in [key("b", Purpose::Browse), key("a", Purpose::Count)] {
+            let got = tokio::time::timeout(
+                Duration::from_secs(1),
+                pool.get_or_open(k, || async { Ok(Fake::new()) }),
+            )
+            .await;
+            assert!(got.expect("ouverture bloquée par une autre").is_ok());
+        }
+        stuck.abort();
+    }
+
+    #[tokio::test]
+    async fn closed_client_is_reopened_open_one_reused() {
+        let pool = Pool::<Fake>::default();
+        let first = pool
+            .get_or_open(key("a", Purpose::Browse), || async { Ok(Fake::new()) })
+            .await
+            .unwrap();
+        let again = pool
+            .get_or_open(key("a", Purpose::Browse), || async {
+                panic!("ne doit pas rouvrir un client ouvert")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        first
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let reopened = pool
+            .get_or_open(key("a", Purpose::Browse), || async { Ok(Fake::new()) })
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &reopened));
+    }
+
+    #[tokio::test]
+    async fn silent_server_times_out_naming_host_and_port() {
+        // Accepte la connexion TCP mais ne répond jamais au démarrage du protocole.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let _held: Vec<_> = listener.incoming().collect();
+        });
+        let cfg = ConnectionConfig {
+            id: String::new(),
+            name: String::new(),
+            engine: crate::store::Engine::Postgres,
+            host: Some("127.0.0.1".into()),
+            port: Some(port),
+            user: Some("u".into()),
+            database: Some("d".into()),
+            file: None,
+            group_id: None,
+            color: None,
+            ssl: false,
+        };
+        let started = std::time::Instant::now();
+        let err = PostgresDriver::connect_with_timeout(&cfg, None, Duration::from_millis(200))
+            .await
+            .err()
+            .expect("la connexion doit expirer");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        match err {
+            CoreError::Connection(m) => assert!(m.contains(&format!("127.0.0.1:{port}")), "{m}"),
+            e => panic!("erreur inattendue : {e:?}"),
+        }
     }
 
     #[test]
