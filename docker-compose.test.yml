@@ -25,6 +25,8 @@ services:
       MYSQL_DATABASE: meridian
     ports:
       - "53306:3306"
+    volumes:
+      - ./crates/core/tests/fixtures/mysql.sql:/docker-entrypoint-initdb.d/mysql.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -umeridian -pmeridian --silent"]
       interval: 2s
@@ -40,6 +42,8 @@ services:
       MARIADB_DATABASE: meridian
     ports:
       - "53307:3306"
+    volumes:
+      - ./crates/core/tests/fixtures/mysql.sql:/docker-entrypoint-initdb.d/mysql.sql:ro
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 2s

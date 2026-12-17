@@ -22,7 +22,7 @@ See `INSTALL.md`.
 Les tests PostgreSQL/MySQL/MariaDB tournent contre des bases Docker et sont marqués `#[ignore = "docker"]` (ignorés par `cargo test`).
 
 ```sh
-docker compose -f docker-compose.test.yml up -d --wait && cargo test -p meridian-core --test postgres_driver -- --ignored
+docker compose -f docker-compose.test.yml up -d --wait && cargo test -p meridian-core --test postgres_driver --test mysql_driver -- --ignored
 docker compose -f docker-compose.test.yml down -v
 ```
 

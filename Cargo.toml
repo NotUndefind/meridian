@@ -23,6 +23,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tokio-postgres = "0.7"
 postgres-native-tls = "0.5"
 native-tls = "0.2"
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "native-tls-tls"] }
 meridian-core = { path = "crates/core" }
 
 [profile.release]

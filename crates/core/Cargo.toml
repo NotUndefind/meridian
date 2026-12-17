@@ -19,6 +19,7 @@ keyring.workspace = true
 tokio-postgres.workspace = true
 postgres-native-tls.workspace = true
 native-tls.workspace = true
+mysql_async.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
