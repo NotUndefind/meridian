@@ -1,9 +1,12 @@
-// Point d'entrée : charge les connexions, affiche l'accueil, ouvre une session au double-clic.
+// Point d'entrée : charge les connexions, affiche l'accueil, ouvre une session au double-clic
+// puis bascule vers l'espace de travail ; la déconnexion ramène à l'accueil.
 
 import { api, isTauri, errorMessage } from './api.js';
 import { toast } from './ui.js';
 import { mountHome } from './views/home.js';
 import { openConnectionSheet } from './views/connection-sheet.js';
+import { mountWorkspace } from './views/workspace.js';
+import { loadIcons } from './icons.js';
 
 const state = { connections: [], groups: [], session: null };
 const appRoot = document.getElementById('app');
@@ -41,16 +44,21 @@ async function openConnection(connection) {
   }
 }
 
-/** Point d'accroche de l'espace de travail (Task 8) : pour l'instant, on garde la session et on le signale. */
-function showWorkspace(sessionId, connection) {
+async function showWorkspace(sessionId, connection) {
   state.session = { id: sessionId, connection };
-  toast(`Connecté à « ${connection.name} »`, 'green');
+  await mountWorkspace(appRoot, { sessionId, connection, onDisconnect: showHome });
+}
+
+function showHome() {
+  state.session = null;
+  home = mountHome(appRoot, { onOpen: openConnection, onNew: newConnection });
+  reload();
 }
 
 function init() {
   if (!isTauri) document.documentElement.classList.add('is-browser');
-  home = mountHome(appRoot, { onOpen: openConnection, onNew: newConnection });
-  reload();
+  loadIcons();
+  showHome();
 }
 
 init();

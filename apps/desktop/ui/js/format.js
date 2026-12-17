@@ -1,0 +1,39 @@
+// Mise en forme des valeurs de cellule et des compteurs. Pur (testé sans DOM).
+
+const MAX_TEXT = 500;
+const numberFormat = new Intl.NumberFormat('fr-FR');
+
+const truncate = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + '…' : s);
+const plural = (n, word) => `${word}${n > 1 ? 's' : ''}`;
+
+function plain(value) {
+  switch (value?.t) {
+    case undefined: return '';
+    case 'Null': return 'NULL';
+    case 'Bool': return String(value.v);
+    case 'Float': return String(value.v);
+    case 'Json': return JSON.stringify(value.v);
+    case 'Bytes': return `‹${value.v.len} ${plural(value.v.len, 'octet')}›`;
+    case 'Array': return `[${value.v.map(plain).join(', ')}]`;
+    case 'Unknown': return value.v.text;
+    default: return String(value.v); // Int (chaîne), Decimal, Text, Date, Time, Timestamp, Uuid
+  }
+}
+
+const CLASSES = { Null: 'null', Int: 'num', Float: 'num', Decimal: 'num', Bool: 'bool', Bytes: 'bytes', Json: 'json' };
+
+/** Valeur → { text, cls } ; cls sert au style (NULL en gris italique, nombres alignés à droite…). */
+export function formatCell(value) {
+  return { text: truncate(plain(value)), cls: CLASSES[value?.t] ?? '' };
+}
+
+export const formatCount = (n) => numberFormat.format(n);
+
+/** « 300 / 1 204 lignes » ; « … » tant que le total n'est pas connu. */
+export function rowsStatus(loaded, total) {
+  const word = plural(total ?? loaded, 'ligne');
+  return `${formatCount(loaded)} / ${total == null ? '…' : formatCount(total)} ${word}`;
+}
+
+/** Texte comparable : minuscules, sans accents (« Élève » → « eleve »). */
+export const foldText = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
