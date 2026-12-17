@@ -1,7 +1,7 @@
 use meridian_core::driver::sqlite::SqliteDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
-use meridian_core::model::{DbObject, ObjectKind, PageQuery, TableRef, Value};
+use meridian_core::model::{DbObject, ObjectKind, PageQuery, RowCount, TableRef, Value};
 use serde_json::json;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -146,5 +146,11 @@ async fn page_reports_has_more() {
 #[tokio::test]
 async fn count_counts() {
     let (_dir, drv) = numbers_fixture();
-    assert_eq!(drv.count(&table("n")).await.unwrap(), 301);
+    assert_eq!(
+        drv.count(&table("n")).await.unwrap(),
+        RowCount {
+            rows: 301,
+            estimated: false
+        }
+    );
 }

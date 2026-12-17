@@ -1,6 +1,6 @@
 //! Commandes appelées par l'interface : simples délégations vers `AppState`.
 
-use meridian_core::model::{Page, PageQuery, SchemaObjects, TableRef};
+use meridian_core::model::{Page, PageQuery, RowCount, SchemaObjects, TableRef};
 use meridian_core::store::{ConnectionConfig, Group};
 use tauri::State;
 
@@ -80,6 +80,6 @@ pub async fn count_rows(
     state: State<'_, AppState>,
     session_id: String,
     table: TableRef,
-) -> Res<u64> {
+) -> Res<RowCount> {
     state.count_rows(&session_id, table).await
 }

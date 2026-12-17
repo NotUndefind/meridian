@@ -30,14 +30,15 @@ export function formatCell(value) {
 export const formatCount = (n) => numberFormat.format(n);
 
 /** « 300 / 1 204 lignes » (lignes atteintes / total) ; « … » tant que le total n'est pas connu. */
-export function rowsStatus(loaded, total) {
+export function rowsStatus(loaded, total, estimated = false) {
   const word = plural(total ?? loaded, 'ligne');
-  return `${formatCount(loaded)} / ${total == null ? '…' : formatCount(total)} ${word}`;
+  const shown = total == null ? '…' : `${estimated ? '~' : ''}${formatCount(total)}`;
+  return `${formatCount(loaded)} / ${shown} ${word}`;
 }
 
 /** Barre d'état d'une grille : chargement, échec de la première page, ou lignes atteintes / total. */
-export function gridStatus({ columns, error, reachedCount, total }) {
-  if (columns.length) return rowsStatus(reachedCount, total);
+export function gridStatus({ columns, error, reachedCount, total, totalEstimated }) {
+  if (columns.length) return rowsStatus(reachedCount, total, totalEstimated);
   return error ? 'Erreur de chargement' : 'Chargement…';
 }
 

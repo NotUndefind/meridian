@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use meridian_core::error::CoreError;
-use meridian_core::model::{Page, PageQuery, SchemaObjects, TableRef};
+use meridian_core::model::{Page, PageQuery, RowCount, SchemaObjects, TableRef};
 use meridian_core::session::SessionManager;
 use meridian_core::store::{ConnectionConfig, Group, Store};
 use serde::Serialize;
@@ -124,7 +124,11 @@ impl AppState {
         Ok(self.sessions.driver(session_id).await?.page(&query).await?)
     }
 
-    pub async fn count_rows(&self, session_id: &str, table: TableRef) -> Result<u64, CommandError> {
+    pub async fn count_rows(
+        &self,
+        session_id: &str,
+        table: TableRef,
+    ) -> Result<RowCount, CommandError> {
         Ok(self
             .sessions
             .driver(session_id)
@@ -208,7 +212,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(p.rows.len(), 5);
-        assert_eq!(st.count_rows(&sid, table("users")).await.unwrap(), 5);
+        assert_eq!(st.count_rows(&sid, table("users")).await.unwrap().rows, 5);
         assert_eq!(
             st.list_databases(&sid).await.unwrap(),
             vec!["main".to_string()]

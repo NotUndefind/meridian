@@ -46,3 +46,8 @@ test('gridStatus : chargement, erreur de première page, puis lignes', () => {
   assert.equal(gridStatus({ columns: cols, error: null, reachedCount: 3, total: 3 }), rowsStatus(3, 3));
   assert.equal(gridStatus({ columns: cols, error: { message: 'x' }, reachedCount: 3, total: 3 }), rowsStatus(3, 3));
 });
+
+test('gridStatus préfixe un total estimé', () => {
+  const text = gridStatus({ columns: [{ name: 'a' }], error: null, reachedCount: 300, total: 1204000, totalEstimated: true });
+  assert.match(text, /^300 \/ ~1\s204\s000 lignes$/u);
+});
