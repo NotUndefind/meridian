@@ -287,7 +287,7 @@ INSERT INTO tricky (id, b) VALUES (2, decode(repeat('ab', 5000000), 'hex'));
 CREATE SCHEMA billing; CREATE TABLE billing.invoices (id int);
 CREATE VIEW v_tricky AS SELECT id FROM tricky; CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x;
 CREATE TABLE parted (id int) PARTITION BY RANGE (id); CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM (0) TO (10);
-CREATE TABLE big AS SELECT g AS id FROM generate_series(1, 1000500) g; ANALYZE big;
+CREATE TABLE big AS SELECT g AS id FROM generate_series(1, 1200000) g; ANALYZE big;
 CREATE DATABASE meridian_other;
 ```
 
