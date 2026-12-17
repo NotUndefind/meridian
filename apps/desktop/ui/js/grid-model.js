@@ -5,7 +5,8 @@
 //    remplace la cible en attente : les positions intermédiaires d'un glissement ne sont jamais demandées ;
 //  - au plus maxPages pages en mémoire : on libère les plus éloignées de la dernière plage demandée ;
 //    la fin connue de la table (rowCount) survit à l'éviction ;
-//  - changer le tri vide le cache et invalide la requête en vol : sa réponse est ignorée.
+//  - changer le tri vide le cache et invalide la requête en vol : sa réponse est ignorée ;
+//  - `error` garde l'échec de la dernière page demandée jusqu'à une page réussie, retry() ou un tri.
 
 /**
  * fetchPage(offset, limit, sort) → Promise<{ columns, rows, offset, has_more }>
@@ -23,6 +24,7 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
   let total = null;
   let knownEnd = 0;          // fin de la plus haute page chargée (lignes atteintes)
   let endOffset = null;      // fin réelle de la table, connue quand une page répond has_more = false
+  let error = null;          // échec de la dernière page demandée (null si aucun)
 
   const emit = () => { for (const cb of listeners) cb(); };
 
@@ -56,6 +58,7 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
 
   function store(index, page) {
     pages.set(index, page.rows);
+    error = null;
     if (page.columns?.length) columns = page.columns;
     const end = index * pageSize + page.rows.length;
     knownEnd = Math.max(knownEnd, end);
@@ -85,7 +88,9 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
           if (target?.wanted.includes(index)) {
             const failed = target;
             target = null;
+            error = err;
             settle(failed, err);
+            emit();
           }
           continue; // page plus visible : l'erreur est sans objet
         }
@@ -134,6 +139,12 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
     get total() { return total; },
     get columns() { return columns; },
     get sort() { return sort; },
+    get error() { return error; },
+    /** Oublie l'échec précédent : les abonnés redemandent alors leurs lignes. */
+    retry() {
+      error = null;
+      emit();
+    },
     /** Cycle aucun → ASC → DESC → aucun, sur une seule colonne. */
     toggleSort(column) {
       const current = sort[0]?.column === column ? sort[0] : null;
@@ -148,6 +159,7 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
       pages = new Map();
       knownEnd = 0;
       endOffset = null;
+      error = null;
       emit();
     },
     onChange(cb) {

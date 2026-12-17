@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatCell, formatCount, rowsStatus, foldText } from '../js/format.js';
+import { formatCell, formatCount, rowsStatus, gridStatus, foldText } from '../js/format.js';
 
 test('formatCell', () => {
   assert.deepEqual(formatCell({ t: 'Null' }), { text: 'NULL', cls: 'null' });
@@ -37,4 +37,12 @@ test('rowsStatus : chargées / total, « … » tant que le total est inconnu', 
 test('foldText : insensible à la casse et aux accents', () => {
   assert.equal(foldText('Élève_Été'), 'eleve_ete');
   assert.ok(foldText('Commandes_Réglées').includes(foldText('reglees')));
+});
+
+test('gridStatus : chargement, erreur de première page, puis lignes', () => {
+  assert.equal(gridStatus({ columns: [], error: null, reachedCount: 0, total: null }), 'Chargement…');
+  assert.equal(gridStatus({ columns: [], error: { message: 'boum' }, reachedCount: 0, total: 5 }), 'Erreur de chargement');
+  const cols = [{ name: 'id' }];
+  assert.equal(gridStatus({ columns: cols, error: null, reachedCount: 3, total: 3 }), rowsStatus(3, 3));
+  assert.equal(gridStatus({ columns: cols, error: { message: 'x' }, reachedCount: 3, total: 3 }), rowsStatus(3, 3));
 });

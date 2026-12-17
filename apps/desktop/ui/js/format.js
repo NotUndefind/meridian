@@ -35,5 +35,11 @@ export function rowsStatus(loaded, total) {
   return `${formatCount(loaded)} / ${total == null ? '…' : formatCount(total)} ${word}`;
 }
 
+/** Barre d'état d'une grille : chargement, échec de la première page, ou lignes atteintes / total. */
+export function gridStatus({ columns, error, reachedCount, total }) {
+  if (columns.length) return rowsStatus(reachedCount, total);
+  return error ? 'Erreur de chargement' : 'Chargement…';
+}
+
 /** Texte comparable : minuscules, sans accents (« Élève » → « eleve »). */
 export const foldText = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();

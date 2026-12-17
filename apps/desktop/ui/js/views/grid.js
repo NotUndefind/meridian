@@ -1,7 +1,8 @@
 // Grille virtualisée : hauteur de ligne fixe, seules les lignes visibles (+ marge) sont dans le DOM.
 // Les pages sont demandées au modèle au défilement (une fois par frame) ; le tri se fait côté serveur.
 
-import { h, fill } from '../ui.js';
+import { h, fill, button } from '../ui.js';
+import { errorMessage } from '../api.js';
 import { formatCell } from '../format.js';
 import { scrollMetrics, rowAtScroll } from '../grid-model.js';
 
@@ -14,7 +15,7 @@ const HEADER_H = 28;  // hauteur de .grid-header (en-tête collant au-dessus des
 export function createGrid({ model, onError }) {
   const header = h('div', { class: 'grid-header', role: 'row' });
   const body = h('div', { class: 'grid-body', role: 'rowgroup' });
-  const message = h('p', { class: 'grid-message' }, 'Chargement…');
+  const message = h('div', { class: 'grid-message', role: 'status' }, 'Chargement…');
   const scroller = h('div', { class: 'grid-scroll', role: 'grid', tabIndex: 0 }, header, body, message);
   const el = h('div', { class: 'grid' }, scroller);
 
@@ -62,8 +63,16 @@ export function createGrid({ model, onError }) {
     const height = Math.max(0, scroller.clientHeight - HEADER_H);
     const metrics = scrollMetrics(count, ROW_H, height);
     body.style.height = `${metrics.height}px`;
+    // Échec de la première page : message d'erreur + « Réessayer » au lieu de « Chargement… ».
+    const firstPageFailed = Boolean(model.error) && !model.columns.length;
     message.hidden = !(model.columns.length === 0 || count === 0);
-    if (model.columns.length && count === 0) message.textContent = 'Aucune ligne.';
+    message.classList.toggle('grid-message--error', firstPageFailed);
+    if (firstPageFailed) {
+      fill(message, h('p', null, errorMessage(model.error)), button('Réessayer', { onClick: () => model.retry() }));
+    } else {
+      const text = model.columns.length ? 'Aucune ligne.' : 'Chargement…';
+      if (message.textContent !== text) message.textContent = text;
+    }
 
     // Au-delà de MAX_SCROLL_PX, scrollTop est converti proportionnellement en position réelle.
     const realTop = metrics.realTop(top);
@@ -75,14 +84,24 @@ export function createGrid({ model, onError }) {
     for (let i = first; i <= last; i++) rows.push(row(i, offset));
     fill(body, rows);
 
+    // Après un échec, on ne redemande rien tout seul (sinon boucle) : « Réessayer » ou un défilement relance.
+    if (model.error) return;
     // Avant le premier chargement, count = 0 : on demande quand même la première page.
     model.ensureRange(first, Math.max(last, first + Math.ceil(height / ROW_H))).then(
       () => { errorShown = false; },
-      (err) => { if (!errorShown) { errorShown = true; onError(err); } });
+      (err) => {
+        // Première page : l'erreur est déjà affichée dans la grille.
+        if (!errorShown && model.columns.length) { errorShown = true; onError(err); }
+      });
+  }
+
+  function onScroll() {
+    if (model.error && model.columns.length) model.retry(); // prévient les abonnés → schedule()
+    else schedule();
   }
 
   const unsubscribe = model.onChange(schedule);
-  scroller.addEventListener('scroll', schedule, { passive: true });
+  scroller.addEventListener('scroll', onScroll, { passive: true });
   const resize = new ResizeObserver(schedule);
   resize.observe(scroller);
 

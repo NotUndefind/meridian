@@ -284,3 +284,38 @@ test('scrollTop qui dépasse le maximum (arrondis) reste borné à la dernière 
   assert.equal(m.realTop(maxTop + 1), rows * rowH - viewport);
   assert.equal(m.realTop(-5), 0);
 });
+
+test('échec de la première page : error exposé et signalé, retry() l\'efface et relance', async () => {
+  let fail = true;
+  const ok = fakePages(10);
+  const fetchPage = (o, l, s) => (fail ? Promise.reject({ code: 'x', message: 'boum' }) : ok(o, l, s));
+  const m = createGridModel({ fetchPage, fetchCount: async () => 10 });
+  await tick();
+  let calls = 0;
+  m.onChange(() => calls++);
+  assert.equal(m.error, null);
+  await assert.rejects(m.ensureRange(0, 5));
+  assert.deepEqual(m.error, { code: 'x', message: 'boum' });
+  assert.equal(calls, 1, 'l\'échec prévient les abonnés');
+  fail = false;
+  m.retry();
+  assert.equal(m.error, null);
+  assert.equal(calls, 2, 'retry() prévient les abonnés');
+  await m.ensureRange(0, 5);
+  assert.equal(m.error, null);
+  assert.equal(m.rowAt(0)[0].v, '0');
+});
+
+test('une page chargée avec succès ou un changement de tri efface l\'erreur', async () => {
+  let fail = true;
+  const ok = fakePages(10);
+  const fetchPage = (o, l, s) => (fail ? Promise.reject({ message: 'boum' }) : ok(o, l, s));
+  const m = createGridModel({ fetchPage, fetchCount: async () => 10 });
+  await assert.rejects(m.ensureRange(0, 5));
+  m.toggleSort('id');
+  assert.equal(m.error, null);
+  await assert.rejects(m.ensureRange(0, 5));
+  fail = false;
+  await m.ensureRange(0, 5);
+  assert.equal(m.error, null);
+});

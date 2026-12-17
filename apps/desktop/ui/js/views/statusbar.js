@@ -1,7 +1,7 @@
 // Barre d'état : nom de la connexion à gauche, lignes atteintes / total de l'onglet actif à droite.
 
 import { h } from '../ui.js';
-import { rowsStatus } from '../format.js';
+import { gridStatus } from '../format.js';
 
 /** Renvoie { el, show(model | null) } ; se met à jour à chaque changement du modèle affiché. */
 export function createStatusbar({ connection }) {
@@ -15,7 +15,10 @@ export function createStatusbar({ connection }) {
       unsubscribe();
       unsubscribe = () => {};
       if (!model) { right.textContent = ''; return; }
-      const update = () => { right.textContent = model.columns.length ? rowsStatus(model.reachedCount, model.total) : 'Chargement…'; };
+      const update = () => {
+        right.textContent = gridStatus(model);
+        right.classList.toggle('statusbar-rows--error', Boolean(model.error) && !model.columns.length);
+      };
       unsubscribe = model.onChange(update);
       update();
     },
