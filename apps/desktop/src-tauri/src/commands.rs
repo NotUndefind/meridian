@@ -2,6 +2,7 @@
 
 use meridian_core::model::{Page, PageQuery, RowCount, SchemaObjects, TableRef};
 use meridian_core::store::{ConnectionConfig, Group};
+use meridian_core::url::ParsedUrl;
 use tauri::State;
 
 use crate::state::{AppState, CommandError};
@@ -17,8 +18,28 @@ pub fn list_connections(state: State<AppState>) -> Vec<ConnectionConfig> {
 pub fn save_connection(
     state: State<AppState>,
     connection: ConnectionConfig,
+    password: Option<String>,
 ) -> Res<ConnectionConfig> {
-    state.save_connection(connection)
+    state.save_connection(connection, password)
+}
+
+#[tauri::command]
+pub async fn test_connection(
+    state: State<'_, AppState>,
+    connection: ConnectionConfig,
+    password: Option<String>,
+) -> Res<()> {
+    state.test_connection(connection, password).await
+}
+
+#[tauri::command]
+pub fn parse_connection_url(state: State<AppState>, url: String) -> Res<ParsedUrl> {
+    state.parse_connection_url(&url)
+}
+
+#[tauri::command]
+pub fn connection_url(state: State<AppState>, id: String, with_password: bool) -> Res<String> {
+    state.connection_url(&id, with_password)
 }
 
 #[tauri::command]

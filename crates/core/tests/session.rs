@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use meridian_core::driver::connect::connect_with_timeout;
 use meridian_core::error::CoreError;
 use meridian_core::session::SessionManager;
 use meridian_core::store::{ConnectionConfig, Engine};
@@ -28,10 +30,10 @@ fn sqlite_cfg(path: &Path) -> ConnectionConfig {
     }
 }
 
-fn pg_cfg() -> ConnectionConfig {
+fn pg_cfg_at(host: &str, port: u16) -> ConnectionConfig {
     ConnectionConfig {
-        host: Some("localhost".into()),
-        port: Some(5432),
+        host: Some(host.into()),
+        port: Some(port),
         ..base_cfg(Engine::Postgres)
     }
 }
@@ -74,10 +76,45 @@ async fn two_sessions_are_independent() {
 }
 
 #[tokio::test]
-async fn postgres_is_unsupported_for_now() {
+async fn closed_port_is_connection_error() {
+    // Port libéré juste avant : plus personne n'écoute.
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let start = Instant::now();
+    let r = SessionManager::new()
+        .open(&pg_cfg_at("127.0.0.1", port), None)
+        .await;
+    assert!(matches!(r, Err(CoreError::Connection(_))));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn connect_times_out_on_silent_server() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _held = l.accept().await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    let start = Instant::now();
+    let r = connect_with_timeout(
+        &pg_cfg_at("127.0.0.1", port),
+        None,
+        Duration::from_millis(300),
+    )
+    .await;
+    assert!(matches!(r, Err(CoreError::Connection(m)) if m.contains("127.0.0.1")));
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn network_engine_without_host_is_invalid() {
+    let cfg = base_cfg(Engine::MySql);
     assert!(matches!(
-        SessionManager::new().open(&pg_cfg(), None).await,
-        Err(CoreError::Unsupported(_))
+        SessionManager::new().open(&cfg, None).await,
+        Err(CoreError::Invalid(_))
     ));
 }
 
