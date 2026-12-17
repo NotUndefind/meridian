@@ -29,7 +29,7 @@ export function formatCell(value) {
 
 export const formatCount = (n) => numberFormat.format(n);
 
-/** « 300 / 1 204 lignes » ; « … » tant que le total n'est pas connu. */
+/** « 300 / 1 204 lignes » (lignes atteintes / total) ; « … » tant que le total n'est pas connu. */
 export function rowsStatus(loaded, total) {
   const word = plural(total ?? loaded, 'ligne');
   return `${formatCount(loaded)} / ${total == null ? '…' : formatCount(total)} ${word}`;

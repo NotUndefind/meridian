@@ -1,22 +1,27 @@
-// Modèle de la grille : cache de pages, tri côté serveur, comptage asynchrone. Pur (testé sans DOM).
+// Modèle de la grille : cache de pages borné, tri côté serveur, comptage asynchrone. Pur (testé sans DOM).
 //
 // Invariants :
-//  - une seule requête en vol par page (pour un même tri) ;
-//  - changer le tri vide le cache et invalide les requêtes en vol : leurs réponses sont ignorées.
+//  - au plus une requête de page en vol (pour un même tri) ; pendant qu'elle tourne, chaque ensureRange
+//    remplace la cible en attente : les positions intermédiaires d'un glissement ne sont jamais demandées ;
+//  - au plus maxPages pages en mémoire : on libère les plus éloignées de la dernière plage demandée ;
+//    la fin connue de la table (rowCount) survit à l'éviction ;
+//  - changer le tri vide le cache et invalide la requête en vol : sa réponse est ignorée.
 
 /**
  * fetchPage(offset, limit, sort) → Promise<{ columns, rows, offset, has_more }>
  * fetchCount() → Promise<number> ; onError(err) est appelé si le comptage échoue.
  */
-export function createGridModel({ fetchPage, fetchCount, pageSize = 300, onError = () => {} }) {
+export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPages = 10, onError = () => {} }) {
   const listeners = new Set();
   let pages = new Map();     // index de page → lignes
-  let inflight = new Map();  // index de page → Promise
   let generation = 0;        // incrémenté à chaque changement de tri
+  let busy = false;          // une requête est en vol pour la génération courante
+  let target = null;         // { wanted: index de pages, waiters: [{ resolve, reject }] } — dernière demande
+  let focus = [0, 0];        // dernière plage demandée (sert à choisir les pages à libérer)
   let columns = [];
   let sort = [];
   let total = null;
-  let knownEnd = 0;          // fin de la plus haute page chargée
+  let knownEnd = 0;          // fin de la plus haute page chargée (lignes atteintes)
   let endOffset = null;      // fin réelle de la table, connue quand une page répond has_more = false
 
   const emit = () => { for (const cb of listeners) cb(); };
@@ -30,49 +35,102 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, onError
     return total ?? Infinity;
   }
 
-  function load(index) {
+  function settle(t, err) {
+    for (const w of t?.waiters ?? []) (err ? w.reject(err) : w.resolve());
+  }
+
+  function evict() {
+    const firstPage = Math.floor(focus[0] / pageSize);
+    const lastPage = Math.floor(focus[1] / pageSize);
+    while (pages.size > maxPages) {
+      let worst = null;
+      let worstDistance = 0;
+      for (const i of pages.keys()) {
+        const d = i < firstPage ? firstPage - i : i > lastPage ? i - lastPage : 0;
+        if (d > worstDistance) { worstDistance = d; worst = i; }
+      }
+      if (worst === null) break; // tout ce qui reste est visible
+      pages.delete(worst);
+    }
+  }
+
+  function store(index, page) {
+    pages.set(index, page.rows);
+    if (page.columns?.length) columns = page.columns;
+    const end = index * pageSize + page.rows.length;
+    knownEnd = Math.max(knownEnd, end);
+    if (!page.has_more) endOffset = end;
+    evict();
+    emit();
+  }
+
+  /** Charge, une page à la fois, les pages manquantes de la cible courante (qui peut changer entre deux). */
+  async function pump() {
     const gen = generation;
-    const promise = fetchPage(index * pageSize, pageSize, sort).then((page) => {
-      if (gen !== generation) return;
-      pages.set(index, page.rows);
-      if (page.columns?.length) columns = page.columns;
-      const end = index * pageSize + page.rows.length;
-      knownEnd = Math.max(knownEnd, end);
-      if (!page.has_more) endOffset = end;
-      emit();
-    }, (err) => {
-      if (gen !== generation) return;
-      throw err;
-    }).finally(() => {
-      if (inflight.get(index) === promise) inflight.delete(index);
-    });
-    inflight.set(index, promise);
-    return promise;
+    busy = true;
+    try {
+      while (gen === generation && target) {
+        const index = target.wanted.find((i) => !pages.has(i));
+        if (index === undefined) {
+          const done = target;
+          target = null;
+          settle(done);
+          break;
+        }
+        let page;
+        try {
+          page = await fetchPage(index * pageSize, pageSize, sort);
+        } catch (err) {
+          if (gen !== generation) return;
+          if (target?.wanted.includes(index)) {
+            const failed = target;
+            target = null;
+            settle(failed, err);
+          }
+          continue; // page plus visible : l'erreur est sans objet
+        }
+        if (gen !== generation) return;
+        store(index, page);
+      }
+    } finally {
+      if (gen === generation) busy = false;
+    }
   }
 
   return {
-    /** Charge les pages manquantes couvrant les lignes first..last (incluses). */
+    /**
+     * Demande les lignes first..last (incluses). Remplace toute demande précédente encore en attente ;
+     * la promesse se résout quand la dernière demande est servie (ou abandonnée par un changement de tri).
+     */
     ensureRange(first, last) {
+      focus = [first, last];
       const end = Math.min(last, lastRow() - 1);
-      const waits = [];
+      const wanted = [];
       for (let p = Math.floor(Math.max(0, first) / pageSize); p * pageSize <= end; p++) {
-        if (pages.has(p)) continue;
-        waits.push(inflight.get(p) ?? load(p));
+        if (!pages.has(p)) wanted.push(p);
       }
-      return Promise.all(waits).then(() => {});
+      const previous = target;
+      return new Promise((resolve, reject) => {
+        const waiters = [...(previous?.waiters ?? []), { resolve, reject }];
+        if (!wanted.length) {
+          target = null;
+          settle({ waiters });
+          return;
+        }
+        target = { wanted, waiters };
+        if (!busy) pump();
+      });
     },
     rowAt(i) {
       return pages.get(Math.floor(i / pageSize))?.[i % pageSize];
     },
     get rowCount() {
       if (endOffset != null) return endOffset;
-      return pages.size ? knownEnd + 1 : 0;
+      return knownEnd ? knownEnd + 1 : 0;
     },
-    get loadedCount() {
-      let n = 0;
-      for (const rows of pages.values()) n += rows.length;
-      return n;
-    },
+    /** Lignes atteintes : fin de la plus haute page chargée (indépendant de l'éviction). */
+    get reachedCount() { return knownEnd; },
+    get cachedPages() { return pages.size; },
     get total() { return total; },
     get columns() { return columns; },
     get sort() { return sort; },
@@ -83,8 +141,11 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, onError
       else if (!current.descending) sort = [{ column, descending: true }];
       else sort = [];
       generation++;
+      busy = false;
+      const abandoned = target;
+      target = null;
+      settle(abandoned);
       pages = new Map();
-      inflight = new Map();
       knownEnd = 0;
       endOffset = null;
       emit();

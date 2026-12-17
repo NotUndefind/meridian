@@ -59,11 +59,11 @@ test('rowCount : lignes connues + 1 tant qu\'il en reste, colonnes exposées', a
   assert.equal(m.rowCount, 0);
   await m.ensureRange(0, 10);
   assert.equal(m.rowCount, 301);
-  assert.equal(m.loadedCount, 300);
+  assert.equal(m.reachedCount, 300);
   assert.deepEqual(m.columns, COLUMNS);
   await m.ensureRange(400, 449);
   assert.equal(m.rowCount, 450);
-  assert.equal(m.loadedCount, 450);
+  assert.equal(m.reachedCount, 450);
 });
 
 test('ne demande pas de page au-delà de la fin connue', async () => {
@@ -170,6 +170,79 @@ test('erreur de comptage : total reste null et onError est appelé', async () =>
   await tick();
   assert.equal(m.total, null);
   assert.deepEqual(errors, [{ message: 'non' }]);
+});
+
+// ---------- Mémoire bornée et requêtes regroupées ----------
+
+test('défiler 50 pages : le cache ne dépasse jamais maxPages, la fin connue survit à l\'éviction', async () => {
+  const fp = spyPages(50 * 300);
+  const m = createGridModel({ fetchPage: fp, fetchCount: async () => 50 * 300 });
+  for (let p = 0; p < 50; p++) {
+    await m.ensureRange(p * 300, p * 300 + 50);
+    assert.ok(m.cachedPages <= 10, `page ${p} : ${m.cachedPages} pages en cache`);
+    assert.equal(m.rowAt(p * 300)[0].v, String(p * 300));
+  }
+  assert.equal(fp.calls.length, 50);
+  assert.equal(m.rowAt(0), undefined, 'la page la plus éloignée a été libérée');
+  assert.equal(m.rowCount, 15000);
+  assert.equal(m.reachedCount, 15000);
+});
+
+test('maxPages est réglable', async () => {
+  const m = createGridModel({ fetchPage: fakePages(3000), fetchCount: async () => 3000, maxPages: 2 });
+  for (let p = 0; p < 5; p++) await m.ensureRange(p * 300, p * 300 + 1);
+  assert.equal(m.cachedPages, 2);
+  assert.ok(m.rowAt(4 * 300) && m.rowAt(3 * 300));
+});
+
+test('page libérée → redemandée quand elle redevient visible', async () => {
+  const fp = spyPages(50 * 300);
+  const m = createGridModel({ fetchPage: fp, fetchCount: async () => 50 * 300 });
+  for (let p = 0; p < 20; p++) await m.ensureRange(p * 300, p * 300 + 50);
+  assert.equal(m.rowAt(0), undefined);
+  const before = fp.calls.length;
+  await m.ensureRange(0, 50);
+  assert.equal(fp.calls.length, before + 1);
+  assert.equal(fp.calls.at(-1).offset, 0);
+  assert.equal(m.rowAt(0)[0].v, '0');
+});
+
+test('glissement rapide : seules la page en vol et la dernière demandée sont chargées', async () => {
+  const inner = fakePages(50 * 300);
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const fetchPage = (offset, limit, sort) => {
+    calls.push(offset);
+    return offset === 0 ? gate.then(() => inner(offset, limit, sort)) : inner(offset, limit, sort);
+  };
+  const m = createGridModel({ fetchPage, fetchCount: async () => 50 * 300 });
+  const waits = [m.ensureRange(0, 50)];
+  for (let p = 1; p <= 20; p++) waits.push(m.ensureRange(p * 300, p * 300 + 50));
+  assert.deepEqual(calls, [0], 'une seule requête en vol');
+  release();
+  await Promise.all(waits); // les appels dépassés se résolvent aussi
+  assert.deepEqual(calls, [0, 6000]);
+  assert.equal(m.rowAt(6000)[0].v, '6000');
+});
+
+test('revenir sur une zone déjà chargée annule la cible en attente', async () => {
+  const inner = fakePages(50 * 300);
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const fetchPage = (offset, limit, sort) => {
+    calls.push(offset);
+    return offset === 300 ? gate.then(() => inner(offset, limit, sort)) : inner(offset, limit, sort);
+  };
+  const m = createGridModel({ fetchPage, fetchCount: async () => 50 * 300 });
+  await m.ensureRange(0, 10);
+  const a = m.ensureRange(300, 310);
+  const b = m.ensureRange(9000, 9010);
+  const c = m.ensureRange(0, 10);
+  release();
+  await Promise.all([a, b, c]);
+  assert.deepEqual(calls, [0, 300], 'la page 30 n\'est jamais demandée');
 });
 
 // ---------- Géométrie du défilement (hauteur plafonnée) ----------

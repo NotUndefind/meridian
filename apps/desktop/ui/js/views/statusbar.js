@@ -1,4 +1,4 @@
-// Barre d'état : nom de la connexion à gauche, lignes chargées / total de l'onglet actif à droite.
+// Barre d'état : nom de la connexion à gauche, lignes atteintes / total de l'onglet actif à droite.
 
 import { h } from '../ui.js';
 import { rowsStatus } from '../format.js';
@@ -15,7 +15,7 @@ export function createStatusbar({ connection }) {
       unsubscribe();
       unsubscribe = () => {};
       if (!model) { right.textContent = ''; return; }
-      const update = () => { right.textContent = model.columns.length ? rowsStatus(model.loadedCount, model.total) : 'Chargement…'; };
+      const update = () => { right.textContent = model.columns.length ? rowsStatus(model.reachedCount, model.total) : 'Chargement…'; };
       unsubscribe = model.onChange(update);
       update();
     },
