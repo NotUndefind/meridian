@@ -63,7 +63,10 @@ async fn open_non_database_file_fails() {
     std::fs::write(f.path(), b"pas une base").unwrap();
     let err = SqliteDriver::open(f.path()).err().unwrap();
     assert!(matches!(err, CoreError::Connection(_)));
-    assert!(err.to_string().contains("n'est pas une base SQLite"), "{err}");
+    assert!(
+        err.to_string().contains("n'est pas une base SQLite"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

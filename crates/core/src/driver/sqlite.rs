@@ -17,6 +17,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct SqliteDriver {
     conn: Arc<Mutex<Connection>>,
+    /// Connexion en lecture seule réservée à `count` : un COUNT(*) lent ne
+    /// bloque pas l'affichage de la première page.
+    count_conn: Arc<Mutex<Connection>>,
 }
 
 impl SqliteDriver {
@@ -34,27 +37,48 @@ impl SqliteDriver {
             .map_err(|e| open_err(path, e))?;
         conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
             .map_err(|e| open_err(path, e))?;
+        let count_conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| open_err(path, e))?;
+        count_conn
+            .busy_timeout(busy_timeout)
+            .map_err(|e| open_err(path, e))?;
         Ok(SqliteDriver {
             conn: Arc::new(Mutex::new(conn)),
+            count_conn: Arc::new(Mutex::new(count_conn)),
         })
     }
 
-    /// Exécute `f` sur la connexion, hors du runtime async.
+    /// Connexion utilisée par `count`.
+    fn count_conn(&self) -> &Arc<Mutex<Connection>> {
+        &self.count_conn
+    }
+
+    /// Exécute `f` sur la connexion principale, hors du runtime async.
     async fn with_conn<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let guard: MutexGuard<Connection> = conn
-                .lock()
-                .map_err(|_| CoreError::Query("La connexion SQLite est indisponible".into()))?;
-            f(&guard)
-        })
-        .await
-        .map_err(|e| CoreError::Query(format!("Tâche SQLite interrompue : {e}")))?
+        run_blocking(&self.conn, f).await
     }
+}
+
+/// Exécute `f` sur `conn` dans un thread bloquant ; le verrou n'est jamais tenu
+/// à travers un `.await`.
+async fn run_blocking<T, F>(conn: &Arc<Mutex<Connection>>, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+{
+    let conn = Arc::clone(conn);
+    tokio::task::spawn_blocking(move || {
+        let guard: MutexGuard<Connection> = conn
+            .lock()
+            .map_err(|_| CoreError::Query("La connexion SQLite est indisponible".into()))?;
+        f(&guard)
+    })
+    .await
+    .map_err(|e| CoreError::Query(format!("Tâche SQLite interrompue : {e}")))?
 }
 
 /// Traduit une erreur survenue à l'ouverture en message lisible (chemin inclus).
@@ -159,7 +183,7 @@ impl Driver for SqliteDriver {
 
     async fn count(&self, t: &TableRef) -> Result<u64> {
         let built = count_rows(&Sqlite, t);
-        self.with_conn(move |conn| {
+        run_blocking(self.count_conn(), move |conn| {
             let n: i64 = conn
                 .query_row(&built.sql, [], |r| r.get(0))
                 .map_err(query_err)?;
@@ -212,6 +236,57 @@ fn convert_text(text: &str, declared: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{PageQuery, TableRef};
+
+    fn table(name: &str) -> TableRef {
+        TableRef {
+            database: None,
+            schema: Some("main".into()),
+            name: name.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn page_does_not_wait_for_a_running_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE n(i INTEGER); INSERT INTO n VALUES (1), (2), (3);")
+            .unwrap();
+        let drv = Arc::new(SqliteDriver::open(&path).unwrap());
+
+        // Simule un COUNT(*) interminable : un thread tient la connexion de comptage.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let count_conn = Arc::clone(drv.count_conn());
+        let holder = std::thread::spawn(move || {
+            let _guard = count_conn.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let counting = tokio::spawn({
+            let drv = Arc::clone(&drv);
+            async move { drv.count(&table("n")).await }
+        });
+        let query = PageQuery {
+            table: table("n"),
+            sort: vec![],
+            offset: 0,
+            limit: 300,
+        };
+        let page = tokio::time::timeout(Duration::from_secs(2), drv.page(&query)).await;
+        let count_done_early = counting.is_finished();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        let page = page.expect("la première page ne doit pas attendre le comptage");
+        assert_eq!(page.unwrap().rows.len(), 3);
+        assert!(!count_done_early, "le comptage aurait dû être bloqué");
+        assert_eq!(counting.await.unwrap().unwrap(), 3);
+    }
 
     #[test]
     fn open_locked_database_says_it_is_locked() {
