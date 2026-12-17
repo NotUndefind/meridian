@@ -1,0 +1,190 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use async_trait::async_trait;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags};
+
+use super::Driver;
+use crate::error::{CoreError, Result};
+use crate::model::{Column, DbObject, ObjectKind, Page, PageQuery, SchemaObjects, TableRef, Value};
+use crate::sql::{count_rows, select_page, Dialect, Sqlite};
+
+const PREVIEW_BYTES: usize = 32;
+
+pub struct SqliteDriver {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl SqliteDriver {
+    /// Ouvre une base existante (jamais créée à la volée).
+    pub fn open(path: &Path) -> Result<SqliteDriver> {
+        let not_a_db =
+            || CoreError::Connection(format!("« {} » n'est pas une base SQLite", path.display()));
+        let conn =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| {
+                CoreError::Connection(format!("Impossible d'ouvrir « {} » : {e}", path.display()))
+            })?;
+        conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
+            .map_err(|_| not_a_db())?;
+        Ok(SqliteDriver {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Exécute `f` sur la connexion, hors du runtime async.
+    async fn with_conn<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard: MutexGuard<Connection> = conn
+                .lock()
+                .map_err(|_| CoreError::Query("La connexion SQLite est indisponible".into()))?;
+            f(&guard)
+        })
+        .await
+        .map_err(|e| CoreError::Query(format!("Tâche SQLite interrompue : {e}")))?
+    }
+}
+
+fn query_err(e: rusqlite::Error) -> CoreError {
+    CoreError::Query(e.to_string())
+}
+
+#[async_trait]
+impl Driver for SqliteDriver {
+    fn dialect(&self) -> &dyn Dialect {
+        &Sqlite
+    }
+
+    async fn databases(&self) -> Result<Vec<String>> {
+        Ok(vec!["main".into()])
+    }
+
+    async fn objects(&self, database: &str) -> Result<Vec<SchemaObjects>> {
+        if database != "main" {
+            return Err(CoreError::NotFound(format!(
+                "Base « {database} » introuvable"
+            )));
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, type FROM sqlite_schema \
+                     WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+                     ORDER BY (type = 'view'), name",
+                )
+                .map_err(query_err)?;
+            let objects = stmt
+                .query_map([], |r| {
+                    let kind = if r.get::<_, String>(1)? == "view" {
+                        ObjectKind::View
+                    } else {
+                        ObjectKind::Table
+                    };
+                    Ok(DbObject {
+                        name: r.get(0)?,
+                        kind,
+                    })
+                })
+                .map_err(query_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            Ok(vec![SchemaObjects {
+                schema: Some("main".into()),
+                objects,
+            }])
+        })
+        .await
+    }
+
+    async fn page(&self, q: &PageQuery) -> Result<Page> {
+        let built = select_page(&Sqlite, q);
+        let (offset, limit) = (q.offset, q.limit as usize);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&built.sql).map_err(query_err)?;
+            let columns: Vec<Column> = stmt
+                .columns()
+                .iter()
+                .map(|c| Column {
+                    name: c.name().to_string(),
+                    type_name: c.decl_type().unwrap_or("").to_string(),
+                })
+                .collect();
+            let types: Vec<String> = columns.iter().map(|c| c.type_name.to_lowercase()).collect();
+            let mut rows = Vec::new();
+            let mut cursor = stmt.query([]).map_err(query_err)?;
+            while let Some(row) = cursor.next().map_err(query_err)? {
+                let cells = types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| row.get_ref(i).map(|v| convert(v, t)).map_err(query_err))
+                    .collect::<Result<Vec<_>>>()?;
+                rows.push(cells);
+            }
+            let has_more = rows.len() > limit;
+            rows.truncate(limit);
+            Ok(Page {
+                columns,
+                rows,
+                offset,
+                has_more,
+            })
+        })
+        .await
+    }
+
+    async fn count(&self, t: &TableRef) -> Result<u64> {
+        let built = count_rows(&Sqlite, t);
+        self.with_conn(move |conn| {
+            let n: i64 = conn
+                .query_row(&built.sql, [], |r| r.get(0))
+                .map_err(query_err)?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        })
+        .await
+    }
+}
+
+/// `declared` est le type déclaré de la colonne, en minuscules.
+fn convert(v: ValueRef<'_>, declared: &str) -> Value {
+    match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) if declared == "bool" || declared == "boolean" => Value::Bool(i != 0),
+        ValueRef::Integer(i) => Value::Int(i),
+        ValueRef::Real(f) => Value::Float(f),
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Err(_) => Value::Unknown {
+                type_name: declared.to_string(),
+                text: String::from_utf8_lossy(bytes).into_owned(),
+            },
+            Ok(text) => convert_text(text, declared),
+        },
+        ValueRef::Blob(bytes) => Value::Bytes {
+            len: bytes.len(),
+            preview_hex: bytes
+                .iter()
+                .take(PREVIEW_BYTES)
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        },
+    }
+}
+
+fn convert_text(text: &str, declared: &str) -> Value {
+    if declared.contains("json") {
+        if let Ok(json) = serde_json::from_str(text) {
+            return Value::Json(json);
+        }
+    }
+    if declared.contains("datetime") || declared.contains("timestamp") {
+        Value::Timestamp(text.to_string())
+    } else if declared.contains("date") {
+        Value::Date(text.to_string())
+    } else {
+        Value::Text(text.to_string())
+    }
+}
