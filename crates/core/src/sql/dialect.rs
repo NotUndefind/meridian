@@ -7,6 +7,14 @@ pub trait Dialect: Send + Sync {
     fn database_qualifies(&self) -> bool {
         false
     }
+    /// Expression convertie en texte.
+    fn text_cast(&self, expr: &str) -> String {
+        expr.to_string()
+    }
+    /// Taille en octets d'une valeur binaire.
+    fn byte_length(&self, expr: &str) -> String;
+    /// `n` premiers octets d'une valeur binaire, en hexadécimal minuscule.
+    fn hex_prefix(&self, expr: &str, n: u32) -> String;
 }
 
 fn quote_with(ident: &str, q: char) -> String {
@@ -25,6 +33,12 @@ impl Dialect for Sqlite {
     fn placeholder(&self, _index: usize) -> String {
         "?".into()
     }
+    fn byte_length(&self, expr: &str) -> String {
+        format!("length(CAST({expr} AS BLOB))")
+    }
+    fn hex_prefix(&self, expr: &str, n: u32) -> String {
+        format!("lower(hex(substr(CAST({expr} AS BLOB), 1, {n})))")
+    }
 }
 
 impl Dialect for Postgres {
@@ -33,6 +47,15 @@ impl Dialect for Postgres {
     }
     fn placeholder(&self, index: usize) -> String {
         format!("${index}")
+    }
+    fn text_cast(&self, expr: &str) -> String {
+        format!("{expr}::text")
+    }
+    fn byte_length(&self, expr: &str) -> String {
+        format!("octet_length({expr})")
+    }
+    fn hex_prefix(&self, expr: &str, n: u32) -> String {
+        format!("encode(substring({expr} from 1 for {n}), 'hex')")
     }
 }
 
@@ -46,6 +69,12 @@ impl Dialect for MySql {
     fn database_qualifies(&self) -> bool {
         true
     }
+    fn byte_length(&self, expr: &str) -> String {
+        format!("OCTET_LENGTH({expr})")
+    }
+    fn hex_prefix(&self, expr: &str, n: u32) -> String {
+        format!("LOWER(HEX(LEFT({expr}, {n})))")
+    }
 }
 
 #[cfg(test)]
@@ -56,6 +85,25 @@ mod tests {
     fn quote_ident_escapes_embedded_quotes() {
         assert_eq!(Sqlite.quote_ident(r#"my "table""#), r#""my ""table""""#);
         assert_eq!(MySql.quote_ident("a`b"), "`a``b`");
+    }
+
+    #[test]
+    fn projection_helpers() {
+        assert_eq!(Postgres.text_cast("x"), "x::text");
+        assert_eq!(MySql.text_cast("x"), "x");
+        assert_eq!(Sqlite.text_cast("x"), "x");
+        assert_eq!(Postgres.byte_length("x"), "octet_length(x)");
+        assert_eq!(MySql.byte_length("x"), "OCTET_LENGTH(x)");
+        assert_eq!(Sqlite.byte_length("x"), "length(CAST(x AS BLOB))");
+        assert_eq!(
+            Postgres.hex_prefix("x", 4),
+            "encode(substring(x from 1 for 4), 'hex')"
+        );
+        assert_eq!(MySql.hex_prefix("x", 4), "LOWER(HEX(LEFT(x, 4)))");
+        assert_eq!(
+            Sqlite.hex_prefix("x", 4),
+            "lower(hex(substr(CAST(x AS BLOB), 1, 4)))"
+        );
     }
 
     #[test]

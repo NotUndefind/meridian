@@ -20,6 +20,9 @@ url = "2"
 percent-encoding = "2"
 keyring = { version = "3", features = ["apple-native"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+tokio-postgres = "0.7"
+postgres-native-tls = "0.5"
+native-tls = "0.2"
 meridian-core = { path = "crates/core" }
 
 [profile.release]

@@ -1,4 +1,5 @@
 pub mod connect;
+pub mod postgres;
 pub mod sqlite;
 
 pub use connect::connect;
