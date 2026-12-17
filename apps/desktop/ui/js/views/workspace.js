@@ -9,6 +9,7 @@ import { createSidebar } from './sidebar.js';
 import { createTabBar } from './tabs.js';
 import { createGrid } from './grid.js';
 import { createStatusbar } from './statusbar.js';
+import { pickDatabase } from '../sidebar-model.js';
 import { createErrorGate } from '../error-gate.js';
 
 /** Monte l'espace de travail dans `root`. onDisconnect() est appelé après la déconnexion. Renvoie { destroy }. */
@@ -21,7 +22,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   const grids = new Map(); // key → { model, grid }
   const objects = new Map(); // key → objet de la sidebar
 
-  const sidebar = createSidebar({ connection, onOpen: (o) => tabs.open({ key: o.key, title: o.name, kind: o.kind }), onDisconnect: disconnect });
+  const sidebar = createSidebar({ connection, onOpen: (o) => tabs.open({ key: o.key, title: o.name, kind: o.kind }), onDisconnect: disconnect, onSelectDatabase: (db) => loadObjects(db) });
   const tabBar = createTabBar({ onActivate: (key) => tabs.activate(key), onClose: (key) => tabs.close(key) });
   const statusbar = createStatusbar({ connection });
   const stage = h('div', { class: 'ws-stage' });
@@ -93,14 +94,34 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     statusbar.destroy();
   }
 
+  // Les onglets ouverts restent : leurs clés contiennent la base, et `objects` conserve leurs entrées.
+  let loadSeq = 0;
+  async function loadObjects(database) {
+    const seq = ++loadSeq;
+    try {
+      const schemas = await api.listObjects(sessionId, database);
+      if (seq !== loadSeq) return; // un choix plus récent a pris le relais
+      const list = schemas.flatMap(({ schema, objects: objs }) => objs
+        .filter((o) => o.kind === 'table' || o.kind === 'view')
+        .map((o) => ({ ...o, database, schema, key: JSON.stringify([database, schema, o.name]) })));
+      for (const o of list) objects.set(o.key, o);
+      sidebar.setObjects(list);
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      sidebar.setObjects([]);
+      showError(err);
+    }
+  }
+
   try {
-    const [database] = await api.listDatabases(sessionId);
-    const schemas = await api.listObjects(sessionId, database);
-    const list = schemas.flatMap(({ schema, objects: objs }) => objs
-      .filter((o) => o.kind === 'table' || o.kind === 'view')
-      .map((o) => ({ ...o, database, schema, key: JSON.stringify([database, schema, o.name]) })));
-    for (const o of list) objects.set(o.key, o);
-    sidebar.setObjects(list);
+    const databases = await api.listDatabases(sessionId);
+    const database = pickDatabase(databases, connection.database);
+    if (database === null) {
+      sidebar.setObjects([]);
+    } else {
+      sidebar.setDatabases(databases, database);
+      await loadObjects(database);
+    }
   } catch (err) {
     sidebar.setObjects([]);
     showError(err);

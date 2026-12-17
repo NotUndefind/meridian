@@ -184,6 +184,10 @@ html.is-browser .sidebar { background: var(--sidebar-fallback); }
 }
 .icon-btn:hover { background: var(--sidebar-item-hover); color: var(--ink); }
 
+.db-picker { display: flex; align-items: center; gap: 8px; padding: 0 12px 8px 20px; flex: none; }
+.db-picker[hidden] { display: none; }
+.db-picker-label { font-size: var(--fs-xs); font-weight: 600; color: var(--ink-3); }
+.db-select { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--sidebar-item-hover); border: 0; border-radius: 6px; padding: 4px 6px; }
 .search {
   display: flex; align-items: center; gap: 6px; height: 28px; margin: 0 10px 4px; padding: 0 8px; flex: none;
   border-radius: var(--r-md); background: var(--surface); border: .5px solid var(--line-strong); color: var(--ink-3);
