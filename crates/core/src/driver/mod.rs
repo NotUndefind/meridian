@@ -1,4 +1,7 @@
+pub mod connect;
 pub mod sqlite;
+
+pub use connect::connect;
 
 use async_trait::async_trait;
 
