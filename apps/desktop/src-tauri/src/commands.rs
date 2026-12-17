@@ -14,7 +14,10 @@ pub fn list_connections(state: State<AppState>) -> Vec<ConnectionConfig> {
 }
 
 #[tauri::command]
-pub fn save_connection(state: State<AppState>, connection: ConnectionConfig) -> Res<ConnectionConfig> {
+pub fn save_connection(
+    state: State<AppState>,
+    connection: ConnectionConfig,
+) -> Res<ConnectionConfig> {
     state.save_connection(connection)
 }
 
@@ -64,11 +67,19 @@ pub async fn list_objects(
 }
 
 #[tauri::command]
-pub async fn get_page(state: State<'_, AppState>, session_id: String, query: PageQuery) -> Res<Page> {
+pub async fn get_page(
+    state: State<'_, AppState>,
+    session_id: String,
+    query: PageQuery,
+) -> Res<Page> {
     state.get_page(&session_id, query).await
 }
 
 #[tauri::command]
-pub async fn count_rows(state: State<'_, AppState>, session_id: String, table: TableRef) -> Res<u64> {
+pub async fn count_rows(
+    state: State<'_, AppState>,
+    session_id: String,
+    table: TableRef,
+) -> Res<u64> {
     state.count_rows(&session_id, table).await
 }

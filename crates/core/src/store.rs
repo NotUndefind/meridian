@@ -99,7 +99,8 @@ impl Store {
                 store.groups = content.groups;
             }
             None => {
-                store.backup_failed = std::fs::copy(&path, dir.join(format!("{FILE_NAME}.bak"))).is_err();
+                store.backup_failed =
+                    std::fs::copy(&path, dir.join(format!("{FILE_NAME}.bak"))).is_err();
             }
         }
         store
@@ -150,7 +151,11 @@ impl Store {
         if self.groups.len() == before {
             return Err(CoreError::NotFound(format!("groupe introuvable : {id}")));
         }
-        for c in self.connections.iter_mut().filter(|c| c.group_id.as_deref() == Some(id)) {
+        for c in self
+            .connections
+            .iter_mut()
+            .filter(|c| c.group_id.as_deref() == Some(id))
+        {
             c.group_id = None;
         }
         Ok(())
@@ -170,7 +175,8 @@ impl Store {
             connections: self.connections.clone(),
             groups: self.groups.clone(),
         };
-        let json = serde_json::to_string_pretty(&content).map_err(|e| CoreError::Io(e.to_string()))?;
+        let json =
+            serde_json::to_string_pretty(&content).map_err(|e| CoreError::Io(e.to_string()))?;
         let tmp = self.dir.join(format!("{FILE_NAME}.tmp"));
         std::fs::write(&tmp, json).map_err(io)?;
         std::fs::rename(&tmp, self.dir.join(FILE_NAME)).map_err(io)
@@ -222,7 +228,10 @@ mod tests {
     fn delete_group_ungroups_connections() {
         let d = tempdir();
         let mut s = Store::load(d.path());
-        let g = s.upsert_group(Group { id: String::new(), name: "Prod".into() });
+        let g = s.upsert_group(Group {
+            id: String::new(),
+            name: "Prod".into(),
+        });
         let mut cfg = sqlite_cfg("", "Local");
         cfg.group_id = Some(g.id.clone());
         s.upsert_connection(cfg);
@@ -274,7 +283,10 @@ mod tests {
         std::fs::write(d.path().join("connections.json"), &bytes).unwrap();
         let s = Store::load(d.path());
         assert!(s.connections().is_empty());
-        assert_eq!(std::fs::read(d.path().join("connections.json.bak")).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(d.path().join("connections.json.bak")).unwrap(),
+            bytes
+        );
     }
 
     #[test]

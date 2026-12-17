@@ -102,7 +102,12 @@ impl AppState {
         session_id: &str,
         database: &str,
     ) -> Result<Vec<SchemaObjects>, CommandError> {
-        Ok(self.sessions.driver(session_id).await?.objects(database).await?)
+        Ok(self
+            .sessions
+            .driver(session_id)
+            .await?
+            .objects(database)
+            .await?)
     }
 
     pub async fn get_page(&self, session_id: &str, query: PageQuery) -> Result<Page, CommandError> {
@@ -110,7 +115,12 @@ impl AppState {
     }
 
     pub async fn count_rows(&self, session_id: &str, table: TableRef) -> Result<u64, CommandError> {
-        Ok(self.sessions.driver(session_id).await?.count(&table).await?)
+        Ok(self
+            .sessions
+            .driver(session_id)
+            .await?
+            .count(&table)
+            .await?)
     }
 }
 
@@ -129,8 +139,11 @@ mod tests {
         let dir = tempdir();
         let path = dir.path().join("fixture.db");
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute(&format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY, label TEXT)"), [])
-            .unwrap();
+        conn.execute(
+            &format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY, label TEXT)"),
+            [],
+        )
+        .unwrap();
         for i in 0..n_rows {
             conn.execute(&format!("INSERT INTO {name} (label) VALUES ('row{i}')"), [])
                 .unwrap();
@@ -180,10 +193,16 @@ mod tests {
         let sid = st.connect(&c.id).await.unwrap();
         let objs = st.list_objects(&sid, "main").await.unwrap();
         assert_eq!(objs[0].objects[0].name, "users");
-        let p = st.get_page(&sid, page_query("users", 0, 300)).await.unwrap();
+        let p = st
+            .get_page(&sid, page_query("users", 0, 300))
+            .await
+            .unwrap();
         assert_eq!(p.rows.len(), 5);
         assert_eq!(st.count_rows(&sid, table("users")).await.unwrap(), 5);
-        assert_eq!(st.list_databases(&sid).await.unwrap(), vec!["main".to_string()]);
+        assert_eq!(
+            st.list_databases(&sid).await.unwrap(),
+            vec!["main".to_string()]
+        );
         st.disconnect(&sid).await;
         assert_eq!(st.list_databases(&sid).await.unwrap_err().code, "not_found");
     }
@@ -191,7 +210,10 @@ mod tests {
     #[tokio::test]
     async fn connect_unknown_id_is_not_found() {
         let d = tempdir();
-        let e = AppState::load(d.path().into()).connect("nope").await.unwrap_err();
+        let e = AppState::load(d.path().into())
+            .connect("nope")
+            .await
+            .unwrap_err();
         assert_eq!(e.code, "not_found");
     }
 
@@ -203,14 +225,23 @@ mod tests {
         let c = st.save_connection(sqlite_cfg(missing.clone())).unwrap();
         let e = st.connect(&c.id).await.unwrap_err();
         assert_eq!(e.code, "connection");
-        assert!(e.message.contains(missing.to_str().unwrap()), "{}", e.message);
+        assert!(
+            e.message.contains(missing.to_str().unwrap()),
+            "{}",
+            e.message
+        );
     }
 
     #[test]
     fn connections_and_groups_persist_and_delete() {
         let d = tempdir();
         let st = AppState::load(d.path().into());
-        let g = st.save_group(Group { id: String::new(), name: "Prod".into() }).unwrap();
+        let g = st
+            .save_group(Group {
+                id: String::new(),
+                name: "Prod".into(),
+            })
+            .unwrap();
         let c = st.save_connection(sqlite_cfg("/x.db".into())).unwrap();
         assert!(!c.id.is_empty() && !g.id.is_empty());
         let reloaded = AppState::load(d.path().into());

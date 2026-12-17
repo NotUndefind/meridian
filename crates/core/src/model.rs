@@ -28,7 +28,9 @@ mod int_as_string {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
-        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -108,7 +110,10 @@ mod tests {
 
     #[test]
     fn null_and_empty_text_differ() {
-        assert_eq!(serde_json::to_value(Value::Null).unwrap(), json!({"t":"Null"}));
+        assert_eq!(
+            serde_json::to_value(Value::Null).unwrap(),
+            json!({"t":"Null"})
+        );
         assert_eq!(
             serde_json::to_value(Value::Text(String::new())).unwrap(),
             json!({"t":"Text","v":""})
@@ -117,6 +122,9 @@ mod tests {
 
     #[test]
     fn object_kind_is_lowercase() {
-        assert_eq!(serde_json::to_value(ObjectKind::View).unwrap(), json!("view"));
+        assert_eq!(
+            serde_json::to_value(ObjectKind::View).unwrap(),
+            json!("view")
+        );
     }
 }
