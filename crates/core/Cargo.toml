@@ -13,6 +13,8 @@ rusqlite = { workspace = true, features = ["column_decltype"] }
 tokio = { workspace = true, features = ["rt", "sync"] }
 uuid.workspace = true
 dirs.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

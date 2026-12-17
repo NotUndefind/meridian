@@ -16,6 +16,8 @@ tempfile = "3"
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 dirs = "5"
+url = "2"
+percent-encoding = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 meridian-core = { path = "crates/core" }
 

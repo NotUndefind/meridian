@@ -14,6 +14,8 @@ pub enum CoreError {
     Io(String),
     #[error("{0}")]
     Corrupt(String),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 impl CoreError {
@@ -25,6 +27,7 @@ impl CoreError {
             Self::Unsupported(_) => "unsupported",
             Self::Io(_) => "io",
             Self::Corrupt(_) => "corrupt",
+            Self::Invalid(_) => "invalid",
         }
     }
 }
@@ -38,5 +41,6 @@ mod tests {
     #[test]
     fn error_codes() {
         assert_eq!(CoreError::NotFound("x".into()).code(), "not_found");
+        assert_eq!(CoreError::Invalid("x".into()).code(), "invalid");
     }
 }
