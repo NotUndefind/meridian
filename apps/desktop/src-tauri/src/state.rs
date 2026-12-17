@@ -24,6 +24,9 @@ impl From<CoreError> for CommandError {
     }
 }
 
+/// Nombre maximal de lignes renvoyées par `get_page`, quoi que demande l'interface.
+pub const MAX_PAGE_LIMIT: u32 = 1000;
+
 pub struct AppState {
     store: Mutex<Store>,
     sessions: SessionManager,
@@ -112,7 +115,12 @@ impl AppState {
             .await?)
     }
 
-    pub async fn get_page(&self, session_id: &str, query: PageQuery) -> Result<Page, CommandError> {
+    pub async fn get_page(
+        &self,
+        session_id: &str,
+        mut query: PageQuery,
+    ) -> Result<Page, CommandError> {
+        query.limit = query.limit.min(MAX_PAGE_LIMIT);
         Ok(self.sessions.driver(session_id).await?.page(&query).await?)
     }
 
@@ -311,5 +319,20 @@ mod tests {
         let conns = st.list_connections();
         assert_eq!(conns.len(), 1);
         assert_eq!(conns[0].group_id.as_deref(), Some(g.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn get_page_caps_the_limit() {
+        let d = tempdir();
+        let st = AppState::load(d.path().into());
+        let (_fixture, path) = fixture_with_table("big", MAX_PAGE_LIMIT as usize + 5);
+        let c = st.save_connection(sqlite_cfg(path)).unwrap();
+        let sid = st.connect(&c.id).await.unwrap();
+        let p = st
+            .get_page(&sid, page_query("big", 0, u32::MAX))
+            .await
+            .unwrap();
+        assert_eq!(p.rows.len(), MAX_PAGE_LIMIT as usize);
+        assert!(p.has_more);
     }
 }
