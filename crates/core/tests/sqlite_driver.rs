@@ -61,10 +61,9 @@ async fn open_missing_file_fails_without_creating() {
 async fn open_non_database_file_fails() {
     let f = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(f.path(), b"pas une base").unwrap();
-    assert!(matches!(
-        SqliteDriver::open(f.path()),
-        Err(CoreError::Connection(_))
-    ));
+    let err = SqliteDriver::open(f.path()).err().unwrap();
+    assert!(matches!(err, CoreError::Connection(_)));
+    assert!(err.to_string().contains("n'est pas une base SQLite"), "{err}");
 }
 
 #[tokio::test]
@@ -93,7 +92,10 @@ async fn objects_keeps_user_tables_starting_with_sqlite() {
     // `sqlite_sequence` (interne) reste masquée, `sqliteusers` (utilisateur) est listée.
     assert_eq!(
         names_and_kinds(&objs[0].objects),
-        vec![("seq", ObjectKind::Table), ("sqliteusers", ObjectKind::Table)]
+        vec![
+            ("seq", ObjectKind::Table),
+            ("sqliteusers", ObjectKind::Table)
+        ]
     );
 }
 

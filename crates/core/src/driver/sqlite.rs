@@ -1,9 +1,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use super::Driver;
 use crate::error::{CoreError, Result};
@@ -11,6 +12,8 @@ use crate::model::{Column, DbObject, ObjectKind, Page, PageQuery, SchemaObjects,
 use crate::sql::{count_rows, select_page, Dialect, Sqlite};
 
 const PREVIEW_BYTES: usize = 32;
+/// Attente maximale quand une autre application verrouille la base.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct SqliteDriver {
     conn: Arc<Mutex<Connection>>,
@@ -19,14 +22,18 @@ pub struct SqliteDriver {
 impl SqliteDriver {
     /// Ouvre une base existante (jamais créée à la volée).
     pub fn open(path: &Path) -> Result<SqliteDriver> {
-        let not_a_db =
-            || CoreError::Connection(format!("« {} » n'est pas une base SQLite", path.display()));
+        Self::open_with_busy_timeout(path, BUSY_TIMEOUT)
+    }
+
+    fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<SqliteDriver> {
         let conn =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| {
                 CoreError::Connection(format!("Impossible d'ouvrir « {} » : {e}", path.display()))
             })?;
+        conn.busy_timeout(busy_timeout)
+            .map_err(|e| open_err(path, e))?;
         conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
-            .map_err(|_| not_a_db())?;
+            .map_err(|e| open_err(path, e))?;
         Ok(SqliteDriver {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -48,6 +55,19 @@ impl SqliteDriver {
         .await
         .map_err(|e| CoreError::Query(format!("Tâche SQLite interrompue : {e}")))?
     }
+}
+
+/// Traduit une erreur survenue à l'ouverture en message lisible (chemin inclus).
+fn open_err(path: &Path, e: rusqlite::Error) -> CoreError {
+    let path = path.display();
+    let msg = match e.sqlite_error_code() {
+        Some(ErrorCode::NotADatabase) => format!("« {path} » n'est pas une base SQLite"),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+            format!("« {path} » est verrouillée par une autre application")
+        }
+        _ => format!("Impossible d'ouvrir « {path} » : {e}"),
+    };
+    CoreError::Connection(msg)
 }
 
 fn query_err(e: rusqlite::Error) -> CoreError {
@@ -186,5 +206,27 @@ fn convert_text(text: &str, declared: &str) -> Value {
         Value::Date(text.to_string())
     } else {
         Value::Text(text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_locked_database_says_it_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let locker = Connection::open(&path).unwrap();
+        locker
+            .execute_batch("CREATE TABLE t(x); BEGIN EXCLUSIVE; INSERT INTO t VALUES (1);")
+            .unwrap();
+        let err = SqliteDriver::open_with_busy_timeout(&path, Duration::from_millis(200))
+            .err()
+            .expect("l'ouverture doit échouer");
+        let msg = err.to_string();
+        assert!(matches!(err, CoreError::Connection(_)), "{msg}");
+        assert!(msg.contains("verrouillée"), "{msg}");
+        assert!(msg.contains(path.to_str().unwrap()), "{msg}");
     }
 }
