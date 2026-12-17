@@ -21,6 +21,7 @@ use crate::store::ConnectionConfig;
 const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATABASE: &str = "postgres";
 const APPLICATION_NAME: &str = "Meridian";
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Au-delà de ce nombre de lignes estimé, `count` renvoie l'estimation du moteur.
 const ESTIMATE_THRESHOLD: f64 = 1_000_000.0;
@@ -65,7 +66,9 @@ impl PostgresDriver {
             .port(port)
             .application_name(APPLICATION_NAME)
             .connect_timeout(connect_timeout)
-            .keepalives(true);
+            .keepalives(true)
+            // Sondes TCP après 30 s d'inactivité (2 h par défaut) : une connexion morte ne bloque pas.
+            .keepalives_idle(KEEPALIVE_IDLE);
         if let Some(user) = &cfg.user {
             config.user(user);
         }

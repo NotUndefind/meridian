@@ -5,6 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts};
+use tokio::sync::Semaphore;
 
 pub use value::mysql_to_value;
 
@@ -18,12 +19,24 @@ use crate::store::ConnectionConfig;
 
 const DEFAULT_PORT: u16 = 3306;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connexions du pool.
+const POOL_MAX: usize = 4;
+/// Comptages simultanés au plus : un `COUNT(*)` peut durer, il reste toujours
+/// `POOL_MAX - COUNT_SLOTS` connexions pour afficher les pages.
+const COUNT_SLOTS: usize = 2;
+/// Inactivité avant les sondes TCP : une connexion morte est détectée au lieu de bloquer.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const _: () = assert!(
+    COUNT_SLOTS < POOL_MAX,
+    "les comptages doivent laisser des connexions"
+);
 const SYSTEM_DATABASES: [&str; 4] = ["information_schema", "performance_schema", "mysql", "sys"];
 
 /// Driver MySQL / MariaDB. Chaque appel prend sa propre connexion dans le pool :
-/// un `count` lent ne bloque pas l'affichage des pages.
+/// un `count` lent ne bloque pas l'affichage des pages (les comptages sont limités à `COUNT_SLOTS`).
 pub struct MySqlDriver {
     pool: Pool,
+    count_slots: Semaphore,
     /// `hôte:port`, cité dans les erreurs de connexion.
     address: String,
     connect_timeout: Duration,
@@ -41,20 +54,9 @@ impl MySqlDriver {
     ) -> Result<MySqlDriver> {
         let host = cfg.host.as_deref().unwrap_or("localhost");
         let port = cfg.port.unwrap_or(DEFAULT_PORT);
-        let constraints = PoolConstraints::new(1, 4).expect("1 ≤ 4");
-        let opts = OptsBuilder::default()
-            .ip_or_hostname(host)
-            .tcp_port(port)
-            .user(cfg.user.clone())
-            .pass(password)
-            .db_name(cfg.database.clone())
-            .prefer_socket(false)
-            // Vérification du certificat et du nom d'hôte (réglages par défaut).
-            .ssl_opts(cfg.ssl.then(SslOpts::default))
-            .init(vec!["SET NAMES utf8mb4"])
-            .pool_opts(PoolOpts::default().with_constraints(constraints));
         let driver = MySqlDriver {
-            pool: Pool::new(opts),
+            pool: Pool::new(pool_opts(cfg, password)),
+            count_slots: Semaphore::new(COUNT_SLOTS),
             address: format!("{host}:{port}"),
             connect_timeout,
         };
@@ -76,6 +78,24 @@ impl MySqlDriver {
             })?
             .map_err(|e| connection_err(&self.address, e))
     }
+}
+
+/// Options du pool pour `cfg`.
+fn pool_opts(cfg: &ConnectionConfig, password: Option<String>) -> OptsBuilder {
+    let constraints = PoolConstraints::new(1, POOL_MAX).expect("1 ≤ POOL_MAX");
+    OptsBuilder::default()
+        .ip_or_hostname(cfg.host.as_deref().unwrap_or("localhost"))
+        .tcp_port(cfg.port.unwrap_or(DEFAULT_PORT))
+        .user(cfg.user.clone())
+        .pass(password)
+        .db_name(cfg.database.clone())
+        .prefer_socket(false)
+        // Vérification du certificat et du nom d'hôte (réglages par défaut).
+        .ssl_opts(cfg.ssl.then(SslOpts::default))
+        // `setup` (et non `init`) : rejoué aussi après la réinitialisation d'une connexion rendue au pool.
+        .setup(vec!["SET NAMES utf8mb4"])
+        .tcp_keepalive(Some(KEEPALIVE_IDLE))
+        .pool_opts(PoolOpts::default().with_constraints(constraints))
 }
 
 /// Erreur du serveur telle quelle ; erreur réseau préfixée par `hôte:port`.
@@ -206,6 +226,12 @@ impl Driver for MySqlDriver {
     }
 
     async fn count(&self, t: &TableRef) -> Result<RowCount> {
+        // Pris avant la connexion : un comptage en attente n'occupe pas le pool.
+        let _slot = self
+            .count_slots
+            .acquire()
+            .await
+            .expect("le sémaphore n'est jamais fermé");
         let mut conn = self.conn().await?;
         let n: Option<u64> = conn
             .query_first(count_rows(&MySql, t).sql)
@@ -269,6 +295,67 @@ mod tests {
             CoreError::Connection(m) => assert!(m.contains(&format!("127.0.0.1:{port}")), "{m}"),
             e => panic!("erreur inattendue : {e:?}"),
         }
+    }
+
+    /// Serveurs Docker de test (`docker-compose.test.yml`), surchargeables comme dans `tests/common`.
+    fn docker_servers() -> Vec<(ConnectionConfig, Option<String>)> {
+        [
+            (
+                "MERIDIAN_TEST_MYSQL",
+                "mysql://meridian:meridian@127.0.0.1:53306/meridian",
+            ),
+            (
+                "MERIDIAN_TEST_MARIADB",
+                "mysql://meridian:meridian@127.0.0.1:53307/meridian",
+            ),
+        ]
+        .into_iter()
+        .map(|(var, default)| {
+            let url = std::env::var(var).unwrap_or_else(|_| default.to_string());
+            let parsed = crate::url::parse_connection_url(&url).unwrap();
+            (parsed.connection, parsed.password)
+        })
+        .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "docker"]
+    async fn charset_survives_connection_reset() {
+        // Le pool réinitialise chaque connexion rendue (COM_RESET_CONNECTION) :
+        // `SET NAMES utf8mb4` doit être rejoué ensuite.
+        for (cfg, pw) in docker_servers() {
+            let d = MySqlDriver::connect(&cfg, pw).await.unwrap();
+            let mut conn = d.conn().await.unwrap();
+            let q = "SELECT @@character_set_client, @@collation_connection";
+            let before: Option<(String, String)> = conn.query_first(q).await.unwrap();
+            assert_eq!(before.as_ref().unwrap().0, "utf8mb4");
+            conn.query_drop("SET NAMES latin1").await.unwrap();
+            conn.reset().await.unwrap();
+            let after: Option<(String, String)> = conn.query_first(q).await.unwrap();
+            assert_eq!(after, before, "{:?}", cfg.port);
+        }
+    }
+
+    #[test]
+    fn pool_opts_replay_charset_after_reset_and_keep_alive() {
+        let cfg = ConnectionConfig {
+            id: String::new(),
+            name: String::new(),
+            engine: crate::store::Engine::MySql,
+            host: Some("h".into()),
+            port: None,
+            user: None,
+            database: None,
+            file: None,
+            group_id: None,
+            color: None,
+            ssl: false,
+        };
+        let opts = mysql_async::Opts::from(pool_opts(&cfg, None));
+        // `setup` est rejoué après COM_RESET_CONNECTION, `init` non.
+        assert_eq!(opts.setup(), ["SET NAMES utf8mb4".to_string()]);
+        assert_eq!(opts.tcp_keepalive(), Some(KEEPALIVE_IDLE));
+        assert_eq!(opts.pool_opts().constraints().max(), POOL_MAX);
     }
 
     #[test]

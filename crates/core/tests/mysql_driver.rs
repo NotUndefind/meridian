@@ -186,3 +186,49 @@ async fn wrong_password_is_connection_error() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn slow_counts_leave_connections_for_pages() {
+    use mysql_async::prelude::Queryable;
+    for (server, cfg, pw) in servers() {
+        // Une table libre pour la page, et un verrou qui bloque les comptages sur `tricky`.
+        let url = format!(
+            "mysql://meridian:{}@{}:{}/meridian",
+            pw.clone().unwrap_or_default(),
+            cfg.host.clone().unwrap(),
+            cfg.port.unwrap()
+        );
+        let mut admin = mysql_async::Conn::from_url(url).await.unwrap();
+        admin
+            .query_drop("CREATE TABLE IF NOT EXISTS meridian_other.free (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        admin.query_drop("LOCK TABLES tricky WRITE").await.unwrap();
+
+        let d = std::sync::Arc::new(driver(&cfg, &pw).await);
+        let counts: Vec<_> = (0..4)
+            .map(|_| {
+                let d = d.clone();
+                tokio::spawn(async move { d.count(&tricky()).await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let free = TableRef {
+            database: Some("meridian_other".into()),
+            schema: None,
+            name: "free".into(),
+        };
+        let page =
+            tokio::time::timeout(std::time::Duration::from_secs(5), d.page(&by_id(free, 10)))
+                .await
+                .unwrap_or_else(|_| panic!("{server} : la page attend une connexion"));
+        admin.query_drop("UNLOCK TABLES").await.unwrap();
+        page.unwrap_or_else(|e| panic!("{server} : {e:?}"));
+        for c in counts {
+            assert_eq!(c.await.unwrap().unwrap().rows, 2, "{server}");
+        }
+        admin.disconnect().await.unwrap();
+    }
+}
