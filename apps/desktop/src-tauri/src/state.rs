@@ -45,18 +45,26 @@ impl AppState {
         self.store().connections().to_vec()
     }
 
-    pub fn save_connection(&self, c: ConnectionConfig) -> Result<ConnectionConfig, CommandError> {
+    /// Applique `f` à une copie du store, l'enregistre, et ne remplace l'état en
+    /// mémoire qu'en cas de succès : mémoire et disque ne divergent jamais.
+    fn update_store<T>(
+        &self,
+        f: impl FnOnce(&mut Store) -> Result<T, CoreError>,
+    ) -> Result<T, CommandError> {
         let mut store = self.store();
-        let saved = store.upsert_connection(c);
-        store.save()?;
-        Ok(saved)
+        let mut next = store.clone();
+        let out = f(&mut next)?;
+        next.save()?;
+        *store = next;
+        Ok(out)
+    }
+
+    pub fn save_connection(&self, c: ConnectionConfig) -> Result<ConnectionConfig, CommandError> {
+        self.update_store(|s| Ok(s.upsert_connection(c)))
     }
 
     pub fn delete_connection(&self, id: &str) -> Result<(), CommandError> {
-        let mut store = self.store();
-        store.delete_connection(id)?;
-        store.save()?;
-        Ok(())
+        self.update_store(|s| s.delete_connection(id))
     }
 
     pub fn list_groups(&self) -> Vec<Group> {
@@ -64,17 +72,11 @@ impl AppState {
     }
 
     pub fn save_group(&self, g: Group) -> Result<Group, CommandError> {
-        let mut store = self.store();
-        let saved = store.upsert_group(g);
-        store.save()?;
-        Ok(saved)
+        self.update_store(|s| Ok(s.upsert_group(g)))
     }
 
     pub fn delete_group(&self, id: &str) -> Result<(), CommandError> {
-        let mut store = self.store();
-        store.delete_group(id)?;
-        store.save()?;
-        Ok(())
+        self.update_store(|s| s.delete_group(id))
     }
 
     pub async fn connect(&self, connection_id: &str) -> Result<String, CommandError> {
@@ -252,5 +254,62 @@ mod tests {
         assert_eq!(reloaded.delete_group(&g.id).unwrap_err().code, "not_found");
         let again = AppState::load(d.path().into());
         assert!(again.list_connections().is_empty() && again.list_groups().is_empty());
+    }
+
+    /// Store dont `save` échoue : fichier illisible et `.bak` impossible à écrire.
+    fn state_with_failing_save() -> (TempDir, AppState) {
+        let d = tempdir();
+        std::fs::write(d.path().join("connections.json"), "{ pas du json").unwrap();
+        std::fs::create_dir(d.path().join("connections.json.bak")).unwrap();
+        let st = AppState::load(d.path().into());
+        (d, st)
+    }
+
+    #[test]
+    fn failed_save_leaves_memory_unchanged() {
+        let (_d, st) = state_with_failing_save();
+        for _ in 0..2 {
+            assert_eq!(
+                st.save_connection(sqlite_cfg("/x.db".into()))
+                    .unwrap_err()
+                    .code,
+                "corrupt"
+            );
+            assert_eq!(
+                st.save_group(Group {
+                    id: String::new(),
+                    name: "Prod".into()
+                })
+                .unwrap_err()
+                .code,
+                "corrupt"
+            );
+        }
+        assert!(st.list_connections().is_empty());
+        assert!(st.list_groups().is_empty());
+    }
+
+    #[test]
+    fn failed_delete_keeps_the_item() {
+        let d = tempdir();
+        let st = AppState::load(d.path().into());
+        let g = st
+            .save_group(Group {
+                id: String::new(),
+                name: "Prod".into(),
+            })
+            .unwrap();
+        let mut cfg = sqlite_cfg("/x.db".into());
+        cfg.group_id = Some(g.id.clone());
+        let c = st.save_connection(cfg).unwrap();
+        // Un dossier non vide à la place du fichier final fait échouer le rename.
+        std::fs::remove_file(d.path().join("connections.json")).unwrap();
+        std::fs::create_dir_all(d.path().join("connections.json").join("bloque")).unwrap();
+        assert_eq!(st.delete_group(&g.id).unwrap_err().code, "io");
+        assert_eq!(st.delete_connection(&c.id).unwrap_err().code, "io");
+        assert_eq!(st.list_groups(), vec![g.clone()]);
+        let conns = st.list_connections();
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].group_id.as_deref(), Some(g.id.as_str()));
     }
 }

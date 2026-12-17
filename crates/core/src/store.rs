@@ -55,7 +55,7 @@ struct FileContent {
     groups: Vec<Group>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
     connections: Vec<ConnectionConfig>,
