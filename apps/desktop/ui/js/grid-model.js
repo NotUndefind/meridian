@@ -95,3 +95,30 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, onError
     },
   };
 }
+
+// ---------- Géométrie du défilement ----------
+// WebKit plafonne la hauteur d'un élément (~33,5 M px) : au-delà de MAX_SCROLL_PX, l'espace de défilement
+// est compressé et scrollTop est converti proportionnellement en position réelle, pour que la fin reste atteignable.
+
+export const MAX_SCROLL_PX = 10_000_000;
+
+/**
+ * count lignes de rowHeight px, zone visible de viewport px.
+ * → { height (hauteur de défilement), ratio (réel / virtuel), rowHeight, realTop(scrollTop) (position réelle en px) }
+ */
+export function scrollMetrics(count, rowHeight, viewport, max = MAX_SCROLL_PX) {
+  const real = count * rowHeight;
+  const height = Math.min(real, max);
+  const range = Math.max(0, height - viewport);
+  const ratio = range > 0 && real > max ? Math.max(0, real - viewport) / range : 1;
+  const maxReal = Math.max(0, real - viewport);
+  // Borné : scrollTop peut dépasser le maximum théorique d'une fraction de pixel, amplifiée par ratio.
+  const realTop = (scrollTop) => Math.min(maxReal, Math.max(0, scrollTop * ratio));
+  return { height, ratio, rowHeight, realTop };
+}
+
+/** Première ligne visible pour un scrollTop donné. */
+export const rowAtScroll = (scrollTop, m) => Math.floor(m.realTop(scrollTop) / m.rowHeight);
+
+/** scrollTop qui amène la ligne `row` en haut de la zone visible. */
+export const scrollForRow = (row, m) => (row * m.rowHeight) / m.ratio;

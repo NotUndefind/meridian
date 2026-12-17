@@ -171,3 +171,43 @@ test('erreur de comptage : total reste null et onError est appelé', async () =>
   assert.equal(m.total, null);
   assert.deepEqual(errors, [{ message: 'non' }]);
 });
+
+// ---------- Géométrie du défilement (hauteur plafonnée) ----------
+import { MAX_SCROLL_PX, scrollMetrics, rowAtScroll, scrollForRow } from '../js/grid-model.js';
+
+test('petite table : correspondance identité', () => {
+  const m = scrollMetrics(1000, 26, 500);
+  assert.equal(m.height, 26000);
+  assert.equal(m.ratio, 1);
+  assert.equal(rowAtScroll(2600, m), 100);
+  assert.equal(scrollForRow(100, m), 2600);
+  assert.equal(m.realTop(2600), 2600);
+});
+
+test('5 000 000 lignes : hauteur plafonnée, scrollTop maximal → dernière page', () => {
+  const rows = 5_000_000, rowH = 26, viewport = 520;
+  const m = scrollMetrics(rows, rowH, viewport);
+  assert.equal(m.height, MAX_SCROLL_PX);
+  assert.ok(MAX_SCROLL_PX <= 10_000_000);
+  const maxTop = m.height - viewport;
+  const first = rowAtScroll(maxTop, m);
+  assert.equal(first, rows - viewport / rowH);
+  assert.equal(Math.ceil((m.realTop(maxTop) + viewport) / rowH) - 1, rows - 1, 'la dernière ligne est visible');
+  assert.equal(rowAtScroll(0, m), 0);
+});
+
+test('ligne → scrollTop → ligne : aller-retour à une ligne près', () => {
+  const m = scrollMetrics(5_000_000, 26, 520);
+  for (const r of [0, 1, 299, 12_345, 2_500_000, 4_999_980]) {
+    const back = rowAtScroll(scrollForRow(r, m), m);
+    assert.ok(Math.abs(back - r) <= 1, `${r} → ${back}`);
+  }
+});
+
+test('scrollTop qui dépasse le maximum (arrondis) reste borné à la dernière page', () => {
+  const rows = 5_000_000, rowH = 26, viewport = 909;
+  const m = scrollMetrics(rows, rowH, viewport);
+  const maxTop = m.height - viewport;
+  assert.equal(m.realTop(maxTop + 1), rows * rowH - viewport);
+  assert.equal(m.realTop(-5), 0);
+});

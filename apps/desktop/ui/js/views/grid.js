@@ -3,10 +3,12 @@
 
 import { h, fill } from '../ui.js';
 import { formatCell } from '../format.js';
+import { scrollMetrics, rowAtScroll } from '../grid-model.js';
 
 const ROW_H = 26;      // doit correspondre à --row-h dans app.css
 const OVERSCAN = 12;   // lignes rendues au-dessus et au-dessous de la zone visible
 const COL_W = 180;
+const HEADER_H = 28;  // hauteur de .grid-header (en-tête collant au-dessus des lignes)
 
 /** Renvoie { el, show(), hide(), destroy() }. onError(err) affiche les erreurs de chargement. */
 export function createGrid({ model, onError }) {
@@ -41,9 +43,10 @@ export function createGrid({ model, onError }) {
     }));
   }
 
-  function row(i) {
+  // offset : décalage (px) entre la position réelle d'une ligne et sa position dans l'espace de défilement.
+  function row(i, offset) {
     const values = model.rowAt(i);
-    const style = `transform: translateY(${i * ROW_H}px)`;
+    const style = `transform: translateY(${i * ROW_H - offset}px)`;
     if (!values) return h('div', { class: 'grid-row is-loading', role: 'row', style });
     return h('div', { class: 'grid-row', role: 'row', style }, values.map((v) => {
       const { text, cls } = formatCell(v);
@@ -55,16 +58,21 @@ export function createGrid({ model, onError }) {
     if (el.hidden) return;
     renderHeader();
     const count = model.total ?? model.rowCount;
-    body.style.height = `${count * ROW_H}px`;
+    const top = scroller.scrollTop;
+    const height = Math.max(0, scroller.clientHeight - HEADER_H);
+    const metrics = scrollMetrics(count, ROW_H, height);
+    body.style.height = `${metrics.height}px`;
     message.hidden = !(model.columns.length === 0 || count === 0);
     if (model.columns.length && count === 0) message.textContent = 'Aucune ligne.';
 
-    const top = scroller.scrollTop;
-    const height = scroller.clientHeight;
-    const first = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
-    const last = Math.min(count, Math.ceil((top + height) / ROW_H) + OVERSCAN) - 1;
+    // Au-delà de MAX_SCROLL_PX, scrollTop est converti proportionnellement en position réelle.
+    const realTop = metrics.realTop(top);
+    const firstVisible = rowAtScroll(top, metrics);
+    const first = Math.max(0, firstVisible - OVERSCAN);
+    const last = Math.min(count, Math.ceil((realTop + height) / ROW_H) + OVERSCAN) - 1;
+    const offset = realTop - top;
     const rows = [];
-    for (let i = first; i <= last; i++) rows.push(row(i));
+    for (let i = first; i <= last; i++) rows.push(row(i, offset));
     fill(body, rows);
 
     // Avant le premier chargement, count = 0 : on demande quand même la première page.
