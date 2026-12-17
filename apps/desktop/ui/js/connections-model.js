@@ -16,3 +16,16 @@ export function groupConnections(connections, groups) {
   if (loose.length) sections.push({ group: null, connections: loose.sort(byName) });
   return sections;
 }
+
+/**
+ * saveGroup(group) → Promise<group>. Renvoie async (name) → id du groupe : le premier appel réussi crée
+ * le groupe, les suivants le réutilisent (et le renomment si le nom a changé) au lieu d'en créer un doublon
+ * — utile quand l'enregistrement de la connexion échoue après la création du groupe.
+ */
+export function createGroupOnce(saveGroup) {
+  let created = null;
+  return async (name) => {
+    if (created?.name !== name) created = await saveGroup({ id: created?.id ?? '', name });
+    return created.id;
+  };
+}

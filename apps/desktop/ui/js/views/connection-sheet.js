@@ -2,6 +2,7 @@
 
 import { api, errorMessage } from '../api.js';
 import { h, button, openSheet, toast } from '../ui.js';
+import { createGroupOnce } from '../connections-model.js';
 
 /** Couleurs vives de tokens.css (enregistrées par nom, rendues via var(--nom) pour suivre le thème). */
 export const COLORS = [
@@ -21,6 +22,8 @@ export function openConnectionSheet({ groups }) {
   return openSheet((close) => {
     let file = null;
     let color = null;
+    // Si l'enregistrement de la connexion échoue, un nouvel essai réutilise le groupe déjà créé.
+    const newGroupId = createGroupOnce(api.saveGroup);
 
     const nameInput = h('input', { class: 'field-input', id: 'c-name', type: 'text', placeholder: 'Ma base', autocomplete: 'off', spellcheck: false, autofocus: true });
 
@@ -77,7 +80,7 @@ export function openConnectionSheet({ groups }) {
       if (groupSelect.value === NEW_GROUP && !newGroup) { toast('Donne un nom au groupe.', 'orange'); groupName.focus(); return; }
       submitBtn.disabled = true;
       try {
-        const groupId = newGroup ? (await api.saveGroup({ id: '', name: newGroup })).id : groupSelect.value || null;
+        const groupId = newGroup ? await newGroupId(newGroup) : groupSelect.value || null;
         const saved = await api.saveConnection({
           id: '', name, engine: 'sqlite', host: null, port: null, user: null, database: null,
           file, group_id: groupId, color, ssl: false,
