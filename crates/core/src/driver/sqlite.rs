@@ -1,0 +1,307 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
+
+use super::Driver;
+use crate::error::{CoreError, Result};
+use crate::model::{Column, DbObject, ObjectKind, Page, PageQuery, SchemaObjects, TableRef, Value};
+use crate::sql::{count_rows, select_page, Dialect, Sqlite};
+
+const PREVIEW_BYTES: usize = 32;
+/// Attente maximale quand une autre application verrouille la base.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub struct SqliteDriver {
+    conn: Arc<Mutex<Connection>>,
+    /// Connexion en lecture seule réservée à `count` : un COUNT(*) lent ne
+    /// bloque pas l'affichage de la première page.
+    count_conn: Arc<Mutex<Connection>>,
+}
+
+impl SqliteDriver {
+    /// Ouvre une base existante (jamais créée à la volée).
+    pub fn open(path: &Path) -> Result<SqliteDriver> {
+        Self::open_with_busy_timeout(path, BUSY_TIMEOUT)
+    }
+
+    fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<SqliteDriver> {
+        let conn =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| {
+                CoreError::Connection(format!("Impossible d'ouvrir « {} » : {e}", path.display()))
+            })?;
+        conn.busy_timeout(busy_timeout)
+            .map_err(|e| open_err(path, e))?;
+        conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| open_err(path, e))?;
+        let count_conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| open_err(path, e))?;
+        count_conn
+            .busy_timeout(busy_timeout)
+            .map_err(|e| open_err(path, e))?;
+        Ok(SqliteDriver {
+            conn: Arc::new(Mutex::new(conn)),
+            count_conn: Arc::new(Mutex::new(count_conn)),
+        })
+    }
+
+    /// Connexion utilisée par `count`.
+    fn count_conn(&self) -> &Arc<Mutex<Connection>> {
+        &self.count_conn
+    }
+
+    /// Exécute `f` sur la connexion principale, hors du runtime async.
+    async fn with_conn<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        run_blocking(&self.conn, f).await
+    }
+}
+
+/// Exécute `f` sur `conn` dans un thread bloquant ; le verrou n'est jamais tenu
+/// à travers un `.await`.
+async fn run_blocking<T, F>(conn: &Arc<Mutex<Connection>>, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+{
+    let conn = Arc::clone(conn);
+    tokio::task::spawn_blocking(move || {
+        let guard: MutexGuard<Connection> = conn
+            .lock()
+            .map_err(|_| CoreError::Query("La connexion SQLite est indisponible".into()))?;
+        f(&guard)
+    })
+    .await
+    .map_err(|e| CoreError::Query(format!("Tâche SQLite interrompue : {e}")))?
+}
+
+/// Traduit une erreur survenue à l'ouverture en message lisible (chemin inclus).
+fn open_err(path: &Path, e: rusqlite::Error) -> CoreError {
+    let path = path.display();
+    let msg = match e.sqlite_error_code() {
+        Some(ErrorCode::NotADatabase) => format!("« {path} » n'est pas une base SQLite"),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+            format!("« {path} » est verrouillée par une autre application")
+        }
+        _ => format!("Impossible d'ouvrir « {path} » : {e}"),
+    };
+    CoreError::Connection(msg)
+}
+
+fn query_err(e: rusqlite::Error) -> CoreError {
+    CoreError::Query(e.to_string())
+}
+
+#[async_trait]
+impl Driver for SqliteDriver {
+    fn dialect(&self) -> &dyn Dialect {
+        &Sqlite
+    }
+
+    async fn databases(&self) -> Result<Vec<String>> {
+        Ok(vec!["main".into()])
+    }
+
+    async fn objects(&self, database: &str) -> Result<Vec<SchemaObjects>> {
+        if database != "main" {
+            return Err(CoreError::NotFound(format!(
+                "Base « {database} » introuvable"
+            )));
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, type FROM sqlite_schema \
+                     WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+                     ORDER BY (type = 'view'), name",
+                )
+                .map_err(query_err)?;
+            let objects = stmt
+                .query_map([], |r| {
+                    let kind = if r.get::<_, String>(1)? == "view" {
+                        ObjectKind::View
+                    } else {
+                        ObjectKind::Table
+                    };
+                    Ok(DbObject {
+                        name: r.get(0)?,
+                        kind,
+                    })
+                })
+                .map_err(query_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            Ok(vec![SchemaObjects {
+                schema: Some("main".into()),
+                objects,
+            }])
+        })
+        .await
+    }
+
+    async fn page(&self, q: &PageQuery) -> Result<Page> {
+        let built = select_page(&Sqlite, q);
+        let (offset, limit) = (q.offset, q.limit as usize);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&built.sql).map_err(query_err)?;
+            let columns: Vec<Column> = stmt
+                .columns()
+                .iter()
+                .map(|c| Column {
+                    name: c.name().to_string(),
+                    type_name: c.decl_type().unwrap_or("").to_string(),
+                })
+                .collect();
+            let types: Vec<String> = columns.iter().map(|c| c.type_name.to_lowercase()).collect();
+            let mut rows = Vec::new();
+            let mut cursor = stmt.query([]).map_err(query_err)?;
+            while let Some(row) = cursor.next().map_err(query_err)? {
+                let cells = types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| row.get_ref(i).map(|v| convert(v, t)).map_err(query_err))
+                    .collect::<Result<Vec<_>>>()?;
+                rows.push(cells);
+            }
+            let has_more = rows.len() > limit;
+            rows.truncate(limit);
+            Ok(Page {
+                columns,
+                rows,
+                offset,
+                has_more,
+            })
+        })
+        .await
+    }
+
+    async fn count(&self, t: &TableRef) -> Result<u64> {
+        let built = count_rows(&Sqlite, t);
+        run_blocking(self.count_conn(), move |conn| {
+            let n: i64 = conn
+                .query_row(&built.sql, [], |r| r.get(0))
+                .map_err(query_err)?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        })
+        .await
+    }
+}
+
+/// `declared` est le type déclaré de la colonne, en minuscules.
+fn convert(v: ValueRef<'_>, declared: &str) -> Value {
+    match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) if declared == "bool" || declared == "boolean" => Value::Bool(i != 0),
+        ValueRef::Integer(i) => Value::Int(i),
+        ValueRef::Real(f) => Value::Float(f),
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Err(_) => Value::Unknown {
+                type_name: declared.to_string(),
+                text: String::from_utf8_lossy(bytes).into_owned(),
+            },
+            Ok(text) => convert_text(text, declared),
+        },
+        ValueRef::Blob(bytes) => Value::Bytes {
+            len: bytes.len(),
+            preview_hex: bytes
+                .iter()
+                .take(PREVIEW_BYTES)
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        },
+    }
+}
+
+fn convert_text(text: &str, declared: &str) -> Value {
+    if declared.contains("json") {
+        if let Ok(json) = serde_json::from_str(text) {
+            return Value::Json(json);
+        }
+    }
+    if declared.contains("datetime") || declared.contains("timestamp") {
+        Value::Timestamp(text.to_string())
+    } else if declared.contains("date") {
+        Value::Date(text.to_string())
+    } else {
+        Value::Text(text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PageQuery, TableRef};
+
+    fn table(name: &str) -> TableRef {
+        TableRef {
+            database: None,
+            schema: Some("main".into()),
+            name: name.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn page_does_not_wait_for_a_running_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE n(i INTEGER); INSERT INTO n VALUES (1), (2), (3);")
+            .unwrap();
+        let drv = Arc::new(SqliteDriver::open(&path).unwrap());
+
+        // Simule un COUNT(*) interminable : un thread tient la connexion de comptage.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let count_conn = Arc::clone(drv.count_conn());
+        let holder = std::thread::spawn(move || {
+            let _guard = count_conn.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let counting = tokio::spawn({
+            let drv = Arc::clone(&drv);
+            async move { drv.count(&table("n")).await }
+        });
+        let query = PageQuery {
+            table: table("n"),
+            sort: vec![],
+            offset: 0,
+            limit: 300,
+        };
+        let page = tokio::time::timeout(Duration::from_secs(2), drv.page(&query)).await;
+        let count_done_early = counting.is_finished();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        let page = page.expect("la première page ne doit pas attendre le comptage");
+        assert_eq!(page.unwrap().rows.len(), 3);
+        assert!(!count_done_early, "le comptage aurait dû être bloqué");
+        assert_eq!(counting.await.unwrap().unwrap(), 3);
+    }
+
+    #[test]
+    fn open_locked_database_says_it_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let locker = Connection::open(&path).unwrap();
+        locker
+            .execute_batch("CREATE TABLE t(x); BEGIN EXCLUSIVE; INSERT INTO t VALUES (1);")
+            .unwrap();
+        let err = SqliteDriver::open_with_busy_timeout(&path, Duration::from_millis(200))
+            .err()
+            .expect("l'ouverture doit échouer");
+        let msg = err.to_string();
+        assert!(matches!(err, CoreError::Connection(_)), "{msg}");
+        assert!(msg.contains("verrouillée"), "{msg}");
+        assert!(msg.contains(path.to_str().unwrap()), "{msg}");
+    }
+}

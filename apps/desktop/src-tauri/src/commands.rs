@@ -1,0 +1,85 @@
+//! Commandes appelées par l'interface : simples délégations vers `AppState`.
+
+use meridian_core::model::{Page, PageQuery, SchemaObjects, TableRef};
+use meridian_core::store::{ConnectionConfig, Group};
+use tauri::State;
+
+use crate::state::{AppState, CommandError};
+
+type Res<T> = Result<T, CommandError>;
+
+#[tauri::command]
+pub fn list_connections(state: State<AppState>) -> Vec<ConnectionConfig> {
+    state.list_connections()
+}
+
+#[tauri::command]
+pub fn save_connection(
+    state: State<AppState>,
+    connection: ConnectionConfig,
+) -> Res<ConnectionConfig> {
+    state.save_connection(connection)
+}
+
+#[tauri::command]
+pub fn delete_connection(state: State<AppState>, id: String) -> Res<()> {
+    state.delete_connection(&id)
+}
+
+#[tauri::command]
+pub fn list_groups(state: State<AppState>) -> Vec<Group> {
+    state.list_groups()
+}
+
+#[tauri::command]
+pub fn save_group(state: State<AppState>, group: Group) -> Res<Group> {
+    state.save_group(group)
+}
+
+#[tauri::command]
+pub fn delete_group(state: State<AppState>, id: String) -> Res<()> {
+    state.delete_group(&id)
+}
+
+#[tauri::command]
+pub async fn connect(state: State<'_, AppState>, connection_id: String) -> Res<String> {
+    state.connect(&connection_id).await
+}
+
+#[tauri::command]
+pub async fn disconnect(state: State<'_, AppState>, session_id: String) -> Res<()> {
+    state.disconnect(&session_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_databases(state: State<'_, AppState>, session_id: String) -> Res<Vec<String>> {
+    state.list_databases(&session_id).await
+}
+
+#[tauri::command]
+pub async fn list_objects(
+    state: State<'_, AppState>,
+    session_id: String,
+    database: String,
+) -> Res<Vec<SchemaObjects>> {
+    state.list_objects(&session_id, &database).await
+}
+
+#[tauri::command]
+pub async fn get_page(
+    state: State<'_, AppState>,
+    session_id: String,
+    query: PageQuery,
+) -> Res<Page> {
+    state.get_page(&session_id, query).await
+}
+
+#[tauri::command]
+pub async fn count_rows(
+    state: State<'_, AppState>,
+    session_id: String,
+    table: TableRef,
+) -> Res<u64> {
+    state.count_rows(&session_id, table).await
+}

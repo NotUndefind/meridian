@@ -1,0 +1,42 @@
+// Pont vers Rust : une fonction par commande Tauri (arguments en camelCase côté JS).
+// Les erreurs arrivent sous la forme { code, message }.
+
+const tauri = window.__TAURI__;
+export const isTauri = Boolean(tauri?.core?.invoke);
+
+function invoke(cmd, args = {}) {
+  if (!isTauri) return Promise.reject({ code: 'no_tauri', message: 'Meridian doit être lancé dans son application.' });
+  return tauri.core.invoke(cmd, args);
+}
+
+/** Message lisible d'une erreur de commande (ou de toute autre exception). */
+export const errorMessage = (err) => err?.message ?? String(err);
+
+const SQLITE_EXTENSIONS = ['db', 'sqlite', 'sqlite3', 'db3'];
+
+/** Sélecteur de fichier natif → chemin, ou null si annulé. */
+async function pickSqliteFile() {
+  if (!isTauri) return null;
+  const path = await tauri.dialog.open({
+    multiple: false,
+    directory: false,
+    filters: [{ name: 'Base SQLite', extensions: SQLITE_EXTENSIONS }, { name: 'Tous', extensions: ['*'] }],
+  });
+  return typeof path === 'string' ? path : null;
+}
+
+export const api = {
+  listConnections: () => invoke('list_connections'),
+  saveConnection: (connection) => invoke('save_connection', { connection }),
+  deleteConnection: (id) => invoke('delete_connection', { id }),
+  listGroups: () => invoke('list_groups'),
+  saveGroup: (group) => invoke('save_group', { group }),
+  deleteGroup: (id) => invoke('delete_group', { id }),
+  connect: (connectionId) => invoke('connect', { connectionId }),
+  disconnect: (sessionId) => invoke('disconnect', { sessionId }),
+  listDatabases: (sessionId) => invoke('list_databases', { sessionId }),
+  listObjects: (sessionId, database) => invoke('list_objects', { sessionId, database }),
+  getPage: (sessionId, query) => invoke('get_page', { sessionId, query }),
+  countRows: (sessionId, table) => invoke('count_rows', { sessionId, table }),
+  pickSqliteFile,
+};
