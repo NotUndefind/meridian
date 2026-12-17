@@ -9,12 +9,14 @@ import { createSidebar } from './sidebar.js';
 import { createTabBar } from './tabs.js';
 import { createGrid } from './grid.js';
 import { createStatusbar } from './statusbar.js';
-
-const showError = (err) => toast(errorMessage(err), 'red');
+import { createErrorGate } from '../error-gate.js';
 
 /** Monte l'espace de travail dans `root`. onDisconnect() est appelé après la déconnexion. Renvoie { destroy }. */
 export async function mountWorkspace(root, { sessionId, connection, onDisconnect }) {
   await loadIcons();
+  // Après la déconnexion, les réponses encore en vol (« Session inconnue : … ») ne sont plus affichées.
+  const errors = createErrorGate((err) => toast(errorMessage(err), 'red'));
+  const showError = (err) => errors.report(err);
   const tabs = createTabs();
   const grids = new Map(); // key → { model, grid }
   const objects = new Map(); // key → objet de la sidebar
@@ -84,6 +86,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   }
 
   function destroy() {
+    errors.close();
     document.removeEventListener('keydown', onKeydown);
     for (const { grid } of grids.values()) grid.destroy();
     grids.clear();
