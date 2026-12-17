@@ -33,8 +33,10 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
     .then(fetchCount)
     .then((c) => { total = c.rows; totalEstimated = c.estimated; emit(); }, onError);
 
+  // Un total estimé (statistiques du moteur) peut être trop bas : il ne borne pas les demandes.
   function lastRow() {
     if (endOffset != null) return endOffset;
+    if (totalEstimated) return Infinity;
     return total ?? Infinity;
   }
 

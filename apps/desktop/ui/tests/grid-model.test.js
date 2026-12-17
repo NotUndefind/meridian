@@ -327,3 +327,20 @@ test('un total estimé est signalé', async () => {
   assert.equal(m.total, 2_000_000);
   assert.equal(m.totalEstimated, true);
 });
+
+test('total estimé : ne plafonne pas le défilement si la table est plus grande', async () => {
+  const m = createGridModel({ fetchPage: fakePages(1200), fetchCount: async () => ({ rows: 1000, estimated: true }), pageSize: 100 });
+  await tick();
+  assert.equal(m.total, 1000);
+  assert.equal(m.totalEstimated, true);
+  await m.ensureRange(1150, 1199);
+  assert.equal(m.rowAt(1199)[0].v, '1199');
+  assert.equal(m.rowCount, 1200);
+});
+
+test('total exact : totalEstimated reste faux', async () => {
+  const m = createGridModel({ fetchPage: fakePages(100), fetchCount: async () => ({ rows: 100, estimated: false }) });
+  await tick();
+  assert.equal(m.total, 100);
+  assert.equal(m.totalEstimated, false);
+});

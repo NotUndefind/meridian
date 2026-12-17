@@ -74,11 +74,15 @@ export function connectionFromForm(form) {
 export function formFromParsedUrl(form, parsed) {
   const next = formFromConnection(parsed.connection);
   const hasPassword = parsed.password != null;
+  // En édition, une URL sans mot de passe qui vise un autre serveur ne doit pas réutiliser
+  // le mot de passe stocké : on le supprime.
+  const otherServer = Boolean(form.id)
+    && ['engine', 'host', 'port', 'user'].some((k) => String(form[k] ?? '').trim() !== String(next[k] ?? '').trim());
   return {
     ...next,
     id: form.id, group_id: form.group_id, color: form.color,
     name: String(form.name ?? '').trim() ? form.name : next.name,
     password: hasPassword ? parsed.password : '',
-    passwordTouched: hasPassword,
+    passwordTouched: hasPassword || otherServer,
   };
 }

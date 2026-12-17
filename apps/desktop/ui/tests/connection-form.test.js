@@ -76,5 +76,24 @@ test("l'URL importée garde groupe et couleur", () => {
   assert.equal(next.port, '5433');
   assert.equal(next.password, 'pw');
   assert.equal(next.passwordTouched, true);
-  assert.equal(formFromParsedUrl(form, { ...parsed, password: null }).passwordTouched, false);
+  // Autre moteur et autre hôte sans mot de passe : le mot de passe stocké est supprimé.
+  const noPw = formFromParsedUrl(form, { ...parsed, password: null });
+  assert.equal(noPw.passwordTouched, true);
+  assert.equal(noPw.password, '');
+  // Nouvelle connexion (sans id) : rien à supprimer.
+  assert.equal(formFromParsedUrl({ ...form, id: '' }, { ...parsed, password: null }).passwordTouched, false);
+});
+
+test('import d\'URL en édition, autre hôte sans mot de passe : le mot de passe stocké est supprimé', () => {
+  const form = formFromConnection({ id: '9', name: 'prod', engine: 'postgres', host: 'old.example', port: 5432, user: 'u' });
+  const parsed = { connection: { engine: 'postgres', host: 'new.example', port: 5432, user: 'u', database: 'db' }, password: null };
+  const next = formFromParsedUrl(form, parsed);
+  assert.equal(connectionFromForm(next).password, '');
+});
+
+test('import d\'URL en édition, même serveur sans mot de passe : le mot de passe stocké est gardé', () => {
+  const form = formFromConnection({ id: '9', name: 'prod', engine: 'postgres', host: 'h', port: 5432, user: 'u' });
+  const parsed = { connection: { engine: 'postgres', host: 'h', port: 5432, user: 'u', database: 'autre' }, password: null };
+  const next = formFromParsedUrl(form, parsed);
+  assert.equal(connectionFromForm(next).password, null);
 });
