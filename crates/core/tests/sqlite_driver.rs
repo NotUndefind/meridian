@@ -84,11 +84,26 @@ async fn objects_lists_tables_then_views() {
 }
 
 #[tokio::test]
+async fn objects_keeps_user_tables_starting_with_sqlite() {
+    let (_dir, drv) = fixture(
+        "CREATE TABLE sqliteusers(x); CREATE TABLE seq(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO seq DEFAULT VALUES;",
+    );
+    let objs = drv.objects("main").await.unwrap();
+    // `sqlite_sequence` (interne) reste masquée, `sqliteusers` (utilisateur) est listée.
+    assert_eq!(
+        names_and_kinds(&objs[0].objects),
+        vec![("seq", ObjectKind::Table), ("sqliteusers", ObjectKind::Table)]
+    );
+}
+
+#[tokio::test]
 async fn page_maps_tricky_values() {
     let (_dir, drv) = fixture(
         "CREATE TABLE t(id INTEGER, big INTEGER, s TEXT, e TEXT, j JSON, b BLOB, ok BOOLEAN, at DATETIME);
          INSERT INTO t VALUES (1, 9007199254740993, '', NULL, '{\"a\":1}', x'00ff', 1, '2026-01-02 03:04:05');
-         INSERT INTO t(id, s) VALUES (2, 'émoji 🚀');",
+         INSERT INTO t(id, s) VALUES (2, 'émoji 🚀');
+         INSERT INTO t(id, s, j) VALUES (3, '😀', '{\"e\":\"😀\"}');",
     );
     let p = drv.page(&q("t", 0, 300)).await.unwrap();
     assert_eq!(p.columns[4].type_name, "JSON");
