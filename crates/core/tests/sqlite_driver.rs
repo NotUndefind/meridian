@@ -123,6 +123,8 @@ async fn page_maps_tricky_values() {
     assert_eq!(r[6], Value::Bool(true));
     assert_eq!(r[7], Value::Timestamp("2026-01-02 03:04:05".into()));
     assert_eq!(p.rows[1][2], Value::Text("émoji 🚀".into()));
+    assert_eq!(p.rows[2][2], Value::Text("😀".into()));
+    assert_eq!(p.rows[2][4], Value::Json(json!({"e": "😀"})));
 }
 
 #[tokio::test]
