@@ -3,6 +3,7 @@
 
 import { api, isTauri, errorMessage } from './api.js';
 import { toast } from './ui.js';
+import { confirmDelete } from './views/confirm-sheet.js';
 import { mountHome } from './views/home.js';
 import { openConnectionSheet } from './views/connection-sheet.js';
 import { mountWorkspace } from './views/workspace.js';
@@ -21,10 +22,33 @@ async function reload() {
   home.render(state.connections, state.groups);
 }
 
-async function newConnection() {
-  const saved = await openConnectionSheet({ groups: state.groups });
+async function newConnection(options = {}) {
+  const saved = await openConnectionSheet({ groups: state.groups, ...options });
   if (!saved) return;
   toast(`Connexion « ${saved.name} » enregistrée`, 'green');
+  await reload();
+}
+
+const importUrl = () => newConnection({ focusUrl: true });
+const editConnection = (connection) => newConnection({ connection });
+
+async function copyUrl(connection, withPassword) {
+  try {
+    await navigator.clipboard.writeText(await api.connectionUrl(connection.id, withPassword));
+    toast('URL copiée', 'green');
+  } catch (err) {
+    toast(errorMessage(err), 'red');
+  }
+}
+
+async function deleteConnection(connection) {
+  if (!(await confirmDelete(connection))) return;
+  try {
+    await api.deleteConnection(connection.id);
+    toast(`Connexion « ${connection.name} » supprimée`, 'green');
+  } catch (err) {
+    toast(errorMessage(err), 'red');
+  }
   await reload();
 }
 
@@ -51,7 +75,10 @@ async function showWorkspace(sessionId, connection) {
 
 function showHome() {
   state.session = null;
-  home = mountHome(appRoot, { onOpen: openConnection, onNew: newConnection });
+  home = mountHome(appRoot, {
+    onOpen: openConnection, onNew: () => newConnection(), onImport: importUrl,
+    onEdit: editConnection, onCopyUrl: copyUrl, onDelete: deleteConnection,
+  });
   reload();
 }
 

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { groupConnections, createGroupOnce } from '../js/connections-model.js';
+import { groupConnections, createGroupOnce, subtitle } from '../js/connections-model.js';
 
 test('groupe et trie, sans-groupe en dernier', () => {
   const r = groupConnections(
@@ -62,4 +62,10 @@ test('createGroupOnce : un échec de création est retenté au prochain essai', 
   await assert.rejects(groupId('Prod'), { message: 'disque plein' });
   assert.equal(await groupId('Prod'), 'g2');
   assert.deepEqual(save.calls.map((g) => g.id), ['', '']);
+});
+
+test('sous-titre : réseau user@hôte:port/base, SQLite chemin', () => {
+  assert.equal(subtitle({ engine: 'postgres', user: 'u', host: 'h', port: 5432, database: 'd' }), 'u@h:5432/d');
+  assert.equal(subtitle({ engine: 'mysql', host: 'h', port: null }), 'h');
+  assert.equal(subtitle({ engine: 'sqlite', file: '/a.db' }), '/a.db');
 });

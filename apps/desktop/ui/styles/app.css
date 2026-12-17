@@ -108,7 +108,8 @@ html.is-browser .topbar { padding-left: 14px; }
 .conn-item.is-busy { opacity: .6; }
 .conn-item:focus-visible { outline-offset: -2px; outline-width: 2px; }
 .conn-name { flex: 1; min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.conn-detail { color: var(--ink-3); font-size: var(--fs-sm); max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.conn-detail { color: var(--ink-3); font-size: var(--fs-sm); max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conn-detail--path { direction: rtl; text-align: left; }
 .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--dot, var(--ink-3)); box-shadow: 0 0 0 .5px var(--line-strong); }
 
 /* États vides */
@@ -118,7 +119,7 @@ html.is-browser .topbar { padding-left: 14px; }
 
 /* ---------- Feuilles modales ---------- */
 .sheet {
-  border: 0; padding: 0; margin: var(--titlebar) auto auto; width: min(440px, calc(100vw - 48px)); max-height: calc(100vh - 64px);
+  border: 0; padding: 0; margin: var(--titlebar) auto auto; width: min(480px, calc(100vw - 48px)); max-height: calc(100vh - 64px);
   border-radius: var(--r-lg); background: var(--sheet-bg); color: var(--ink); box-shadow: var(--shadow-sheet);
   overflow: auto; animation: sheet-in var(--t-med) var(--ease);
 }
@@ -277,3 +278,34 @@ html.is-browser .sidebar { background: var(--sidebar-fallback); }
 .statusbar-conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .statusbar-rows { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .statusbar-rows--error { color: var(--red); }
+
+/* ---------- Connexions réseau : formulaire, menu ---------- */
+.sheet-text { color: var(--ink-2); line-height: 1.5; margin-bottom: 18px; }
+.sheet-actions .spacer { flex: 1; }
+.field-split { display: flex; gap: 10px; }
+.field-split .field { flex: 1; min-width: 0; }
+.field-split .field--port { flex: none; width: 96px; }
+.field-error { color: var(--red); font-size: var(--fs-xs); }
+.check { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; color: var(--ink-2); font-size: 12.5px; }
+.btn--danger { background: var(--red); color: #fff; box-shadow: var(--shadow-sm); }
+.btn--danger:hover:not(:disabled) { filter: brightness(.94); }
+.home-actions { gap: 8px; }
+
+.conn-more {
+  flex: none; width: 26px; height: 24px; border: 0; border-radius: var(--r-sm); background: transparent;
+  color: var(--ink-3); font-size: 15px; line-height: 1; opacity: 0; transition: opacity var(--t-fast), background var(--t-fast);
+}
+.conn-item:hover .conn-more, .conn-item:focus-within .conn-more, .conn-more:focus-visible { opacity: 1; }
+.conn-more:hover { background: var(--surface-3); color: var(--ink); }
+
+.menu {
+  position: fixed; z-index: 70; min-width: 200px; padding: 4px; display: flex; flex-direction: column;
+  background: var(--surface); border: .5px solid var(--line-strong); border-radius: var(--r-md); box-shadow: var(--shadow-md);
+  animation: toast-in var(--t-fast) var(--ease);
+}
+.menu-item {
+  border: 0; background: transparent; text-align: left; padding: 6px 10px; border-radius: var(--r-sm);
+  color: var(--ink); font-size: var(--fs-sm); white-space: nowrap;
+}
+.menu-item:hover, .menu-item:focus-visible { background: var(--surface-2); outline: none; }
+.menu-item--danger { color: var(--red); }

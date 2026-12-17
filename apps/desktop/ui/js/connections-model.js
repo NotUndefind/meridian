@@ -29,3 +29,9 @@ export function createGroupOnce(saveGroup) {
     return created.id;
   };
 }
+
+/** Sous-titre d'une connexion : `user@hôte:port/base` en réseau, chemin du fichier en SQLite. */
+export function subtitle(c) {
+  if (c.engine === 'sqlite' || !c.host) return c.file || '';
+  return `${c.user ? `${c.user}@` : ''}${c.host}${c.port ? `:${c.port}` : ''}${c.database ? `/${c.database}` : ''}`;
+}
