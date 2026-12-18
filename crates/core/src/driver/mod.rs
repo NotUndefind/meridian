@@ -3,7 +3,11 @@ pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
 
-pub use connect::connect;
+/// Suffixe ajouté aux erreurs TLS quand le certificat est vérifié.
+pub const SELF_SIGNED_HINT: &str =
+    "Si le serveur utilise un certificat auto-signé, choisis « SSL sans vérification ».";
+
+pub use connect::{connect, Connected, Credentials};
 
 use async_trait::async_trait;
 

@@ -12,6 +12,11 @@ pub fn db_password_key(connection_id: &str) -> String {
     format!("{connection_id}/db")
 }
 
+/// Clé du secret SSH d'une connexion : mot de passe SSH ou phrase secrète de la clé.
+pub fn ssh_secret_key(connection_id: &str) -> String {
+    format!("{connection_id}/ssh")
+}
+
 pub trait SecretStore: Send + Sync {
     /// Secret absent → `Ok(None)`.
     fn get(&self, key: &str) -> Result<Option<String>>;

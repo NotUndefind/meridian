@@ -1,16 +1,19 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use crate::driver::{connect, Driver};
+use crate::driver::connect::{connect, Connected, Credentials};
+use crate::driver::Driver;
 use crate::error::{CoreError, Result};
+use crate::ssh::HostKeyFiles;
 use crate::store::ConnectionConfig;
 
-/// Pilotes ouverts, indexés par identifiant de session.
+/// Connexions ouvertes (driver et tunnel SSH), indexées par identifiant de session.
 #[derive(Default)]
 pub struct SessionManager {
-    sessions: RwLock<HashMap<String, Arc<dyn Driver>>>,
+    sessions: RwLock<HashMap<String, Connected>>,
 }
 
 impl SessionManager {
@@ -19,10 +22,15 @@ impl SessionManager {
     }
 
     /// Ouvre une connexion et renvoie l'identifiant de session.
-    pub async fn open(&self, cfg: &ConnectionConfig, password: Option<String>) -> Result<String> {
-        let driver = connect(cfg, password).await?;
+    pub async fn open(
+        &self,
+        cfg: &ConnectionConfig,
+        creds: Credentials,
+        host_keys: &HostKeyFiles,
+    ) -> Result<String> {
+        let connected = connect(cfg, creds, host_keys).await?;
         let id = uuid::Uuid::new_v4().to_string();
-        self.sessions.write().await.insert(id.clone(), driver);
+        self.sessions.write().await.insert(id.clone(), connected);
         Ok(id)
     }
 
@@ -31,11 +39,22 @@ impl SessionManager {
             .read()
             .await
             .get(session_id)
-            .cloned()
+            .map(|c| c.driver.clone())
             .ok_or_else(|| CoreError::NotFound(format!("Session inconnue : {session_id}")))
     }
 
-    /// Ferme une session ; sans effet si elle n'existe pas.
+    /// Adresse locale du tunnel SSH de la session, s'il y en a un.
+    pub async fn tunnel_addr(&self, session_id: &str) -> Option<SocketAddr> {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)?
+            .tunnel
+            .as_ref()
+            .map(|t| t.local_addr())
+    }
+
+    /// Ferme une session (et son tunnel) ; sans effet si elle n'existe pas.
     pub async fn close(&self, session_id: &str) {
         self.sessions.write().await.remove(session_id);
     }

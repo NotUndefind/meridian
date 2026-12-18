@@ -5,7 +5,7 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_AL
 use serde::Serialize;
 
 use crate::error::{CoreError, Result};
-use crate::store::{ConnectionConfig, Engine};
+use crate::store::{ConnectionConfig, Engine, SslMode};
 
 /// Tout est encodé sauf `A-Za-z0-9-._~`.
 const ENCODE: &AsciiSet = &NON_ALPHANUMERIC
@@ -31,23 +31,25 @@ fn non_empty(s: String) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn ssl_requested(url: &url::Url) -> bool {
-    url.query_pairs().any(|(k, v)| {
+/// Table de correspondance libpq / MySQL (casse ignorée) ; sans paramètre → `Off`.
+fn ssl_mode(url: &url::Url) -> SslMode {
+    let mut mode = SslMode::Off;
+    for (k, v) in url.query_pairs() {
         let v = v.to_ascii_lowercase();
-        match k.as_ref() {
-            "sslmode" | "ssl-mode" => matches!(
-                v.as_str(),
-                "require"
-                    | "verify-ca"
-                    | "verify-full"
-                    | "required"
-                    | "verify_ca"
-                    | "verify_identity"
-            ),
-            "ssl" => matches!(v.as_str(), "true" | "1"),
-            _ => false,
+        let found = match k.as_ref() {
+            "sslmode" | "ssl-mode" => match v.as_str() {
+                "verify-ca" | "verify-full" | "verify_ca" | "verify_identity" => SslMode::Verify,
+                "require" | "required" => SslMode::NoVerify,
+                _ => SslMode::Off,
+            },
+            "ssl" if matches!(v.as_str(), "true" | "1") => SslMode::Verify,
+            _ => SslMode::Off,
+        };
+        if found != SslMode::Off {
+            mode = found;
         }
-    })
+    }
+    mode
 }
 
 pub fn parse_connection_url(s: &str) -> Result<ParsedUrl> {
@@ -75,7 +77,8 @@ pub fn parse_connection_url(s: &str) -> Result<ParsedUrl> {
         file: None,
         group_id: None,
         color: None,
-        ssl: false,
+        ssl: SslMode::Off,
+        ssh: None,
     };
 
     if engine == Engine::Sqlite {
@@ -105,7 +108,7 @@ pub fn parse_connection_url(s: &str) -> Result<ParsedUrl> {
     connection.port = url.port();
     connection.user = non_empty(decode(url.username())?);
     connection.database = non_empty(decode(url.path().trim_start_matches('/'))?);
-    connection.ssl = ssl_requested(&url);
+    connection.ssl = ssl_mode(&url);
     connection.name = connection
         .database
         .clone()
@@ -138,9 +141,14 @@ pub fn connection_url(cfg: &ConnectionConfig, password: Option<&str>) -> Result<
         .as_deref()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| CoreError::Invalid("Hôte manquant".into()))?;
-    let (scheme, ssl_param) = match cfg.engine {
-        Engine::Postgres => ("postgres", "sslmode=require"),
-        _ => ("mysql", "ssl-mode=REQUIRED"),
+    let postgres = cfg.engine == Engine::Postgres;
+    let scheme = if postgres { "postgres" } else { "mysql" };
+    let ssl_param = match (cfg.ssl, postgres) {
+        (SslMode::Off, _) => None,
+        (SslMode::Verify, true) => Some("sslmode=verify-full"),
+        (SslMode::Verify, false) => Some("ssl-mode=VERIFY_IDENTITY"),
+        (SslMode::NoVerify, true) => Some("sslmode=require"),
+        (SslMode::NoVerify, false) => Some("ssl-mode=REQUIRED"),
     };
 
     let mut out = format!("{scheme}://");
@@ -164,7 +172,7 @@ pub fn connection_url(cfg: &ConnectionConfig, password: Option<&str>) -> Result<
         out.push('/');
         out.push_str(&enc(db));
     }
-    if cfg.ssl {
+    if let Some(ssl_param) = ssl_param {
         out.push('?');
         out.push_str(ssl_param);
     }
@@ -174,6 +182,7 @@ pub fn connection_url(cfg: &ConnectionConfig, password: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{SshAuth, SshConfig};
 
     #[test]
     fn parses_postgres_url() {
@@ -186,7 +195,7 @@ mod tests {
         assert_eq!(p.connection.port, Some(6543));
         assert_eq!(p.connection.user.as_deref(), Some("bob"));
         assert_eq!(p.connection.database.as_deref(), Some("shop"));
-        assert!(p.connection.ssl);
+        assert_eq!(p.connection.ssl, SslMode::NoVerify);
         assert_eq!(p.password.as_deref(), Some("s3cret"));
         assert_eq!(p.connection.name, "shop");
     }
@@ -262,7 +271,7 @@ mod tests {
         let mut c = parse_connection_url("mysql://u@h:3307/d")
             .unwrap()
             .connection;
-        c.ssl = true;
+        c.ssl = SslMode::NoVerify;
         assert_eq!(
             connection_url(&c, None).unwrap(),
             "mysql://u@h:3307/d?ssl-mode=REQUIRED"
@@ -270,25 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn ssl_variants_and_ipv6_build() {
-        assert!(
-            parse_connection_url("mysql://u@h/d?ssl-mode=verify_identity")
-                .unwrap()
-                .connection
-                .ssl
-        );
-        assert!(
-            parse_connection_url("postgres://u@h/d?ssl=1")
-                .unwrap()
-                .connection
-                .ssl
-        );
-        assert!(
-            !parse_connection_url("postgres://u@h/d?sslmode=disable")
-                .unwrap()
-                .connection
-                .ssl
-        );
+    fn ipv6_build() {
         let c = parse_connection_url("postgres://u@[::1]:5432/d")
             .unwrap()
             .connection;
@@ -316,5 +307,58 @@ mod tests {
             connection_url(&h, None),
             Err(CoreError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn ssl_params_follow_libpq() {
+        let m = |u: &str| parse_connection_url(u).unwrap().connection.ssl;
+        assert_eq!(m("postgres://h/d?sslmode=require"), SslMode::NoVerify);
+        assert_eq!(m("postgres://h/d?sslmode=verify-ca"), SslMode::Verify);
+        assert_eq!(m("postgres://h/d?sslmode=verify-full"), SslMode::Verify);
+        assert_eq!(m("postgres://h/d?sslmode=prefer"), SslMode::Off);
+        assert_eq!(m("postgres://h/d?sslmode=disable"), SslMode::Off);
+        assert_eq!(m("mysql://h/d?ssl-mode=required"), SslMode::NoVerify);
+        assert_eq!(m("mysql://h/d?ssl-mode=VERIFY_IDENTITY"), SslMode::Verify);
+        assert_eq!(m("mysql://h/d?ssl=true"), SslMode::Verify);
+        assert_eq!(m("postgres://h/d?ssl=1"), SslMode::Verify);
+    }
+
+    #[test]
+    fn ssl_modes_are_written() {
+        let url = |u: &str, ssl| {
+            let mut c = parse_connection_url(u).unwrap().connection;
+            c.ssl = ssl;
+            connection_url(&c, None).unwrap()
+        };
+        assert_eq!(
+            url("postgres://h/d", SslMode::Verify),
+            "postgres://h/d?sslmode=verify-full"
+        );
+        assert_eq!(
+            url("mysql://h/d", SslMode::Verify),
+            "mysql://h/d?ssl-mode=VERIFY_IDENTITY"
+        );
+        assert_eq!(
+            url("postgres://h/d", SslMode::NoVerify),
+            "postgres://h/d?sslmode=require"
+        );
+        assert_eq!(
+            url("mysql://h/d", SslMode::NoVerify),
+            "mysql://h/d?ssl-mode=REQUIRED"
+        );
+        assert_eq!(url("mysql://h/d", SslMode::Off), "mysql://h/d");
+    }
+
+    #[test]
+    fn ssh_is_not_in_url() {
+        let mut c = parse_connection_url("postgres://h/d").unwrap().connection;
+        c.ssh = Some(SshConfig {
+            host: "bastion.example".into(),
+            port: Some(2222),
+            user: "me".into(),
+            auth: SshAuth::Password,
+        });
+        let url = connection_url(&c, None).unwrap();
+        assert!(!url.contains("ssh") && !url.contains("bastion"), "{url}");
     }
 }

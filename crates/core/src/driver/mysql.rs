@@ -1,5 +1,6 @@
 mod value;
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,13 +10,13 @@ use tokio::sync::Semaphore;
 
 pub use value::mysql_to_value;
 
-use super::Driver;
+use super::{Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
     Column, DbObject, ObjectKind, Page, PageQuery, RowCount, SchemaObjects, TableRef, Value,
 };
 use crate::sql::{count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection};
-use crate::store::ConnectionConfig;
+use crate::store::{ConnectionConfig, SslMode};
 
 const DEFAULT_PORT: u16 = 3306;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,25 +40,36 @@ pub struct MySqlDriver {
     count_slots: Semaphore,
     /// `hôte:port`, cité dans les erreurs de connexion.
     address: String,
+    /// Certificat vérifié : une erreur TLS suggère « SSL sans vérification ».
+    verify_tls: bool,
     connect_timeout: Duration,
 }
 
 impl MySqlDriver {
-    pub async fn connect(cfg: &ConnectionConfig, password: Option<String>) -> Result<MySqlDriver> {
-        Self::connect_with_timeout(cfg, password, CONNECT_TIMEOUT).await
+    pub async fn connect(
+        cfg: &ConnectionConfig,
+        password: Option<String>,
+        via: Option<SocketAddr>,
+    ) -> Result<MySqlDriver> {
+        Self::connect_with_timeout(cfg, password, via, CONNECT_TIMEOUT).await
     }
 
     async fn connect_with_timeout(
         cfg: &ConnectionConfig,
         password: Option<String>,
+        via: Option<SocketAddr>,
         connect_timeout: Duration,
     ) -> Result<MySqlDriver> {
         let host = cfg.host.as_deref().unwrap_or("localhost");
         let port = cfg.port.unwrap_or(DEFAULT_PORT);
         let driver = MySqlDriver {
-            pool: Pool::new(pool_opts(cfg, password)),
+            pool: Pool::new(pool_opts(cfg, password, via)),
             count_slots: Semaphore::new(COUNT_SLOTS),
-            address: format!("{host}:{port}"),
+            address: match via {
+                Some(_) => format!("{host}:{port} (via SSH)"),
+                None => format!("{host}:{port}"),
+            },
+            verify_tls: cfg.ssl == SslMode::Verify,
             connect_timeout,
         };
         // Valide les paramètres tout de suite ; le pool gère ensuite les reconnexions.
@@ -76,32 +88,65 @@ impl MySqlDriver {
                     self.address
                 ))
             })?
-            .map_err(|e| connection_err(&self.address, e))
+            .map_err(|e| connection_err(&self.address, self.verify_tls, e))
     }
 }
 
 /// Options du pool pour `cfg`.
-fn pool_opts(cfg: &ConnectionConfig, password: Option<String>) -> OptsBuilder {
+fn pool_opts(
+    cfg: &ConnectionConfig,
+    password: Option<String>,
+    via: Option<SocketAddr>,
+) -> OptsBuilder {
     let constraints = PoolConstraints::new(1, POOL_MAX).expect("1 ≤ POOL_MAX");
+    let host = cfg.host.as_deref().unwrap_or("localhost");
+    let (connect_host, connect_port) = match via {
+        Some(via) => (via.ip().to_string(), via.port()),
+        None => (host.to_string(), cfg.port.unwrap_or(DEFAULT_PORT)),
+    };
     OptsBuilder::default()
-        .ip_or_hostname(cfg.host.as_deref().unwrap_or("localhost"))
-        .tcp_port(cfg.port.unwrap_or(DEFAULT_PORT))
+        .ip_or_hostname(connect_host)
+        .tcp_port(connect_port)
         .user(cfg.user.clone())
         .pass(password)
         .db_name(cfg.database.clone())
         .prefer_socket(false)
-        // Vérification du certificat et du nom d'hôte (réglages par défaut).
-        .ssl_opts(cfg.ssl.then(SslOpts::default))
+        .ssl_opts(ssl_opts(cfg.ssl, host, via.is_some()))
         // `setup` (et non `init`) : rejoué aussi après la réinitialisation d'une connexion rendue au pool.
         .setup(vec!["SET NAMES utf8mb4"])
         .tcp_keepalive(Some(KEEPALIVE_IDLE))
         .pool_opts(PoolOpts::default().with_constraints(constraints))
 }
 
+/// Options TLS. `Verify` contrôle certificat et nom d'hôte ; à travers un
+/// tunnel (`via`), le nom attendu reste le vrai hôte `tls_host`, pas `127.0.0.1`.
+fn ssl_opts(mode: SslMode, tls_host: &str, via: bool) -> Option<SslOpts> {
+    match mode {
+        SslMode::Off => None,
+        SslMode::Verify => {
+            let opts = SslOpts::default();
+            Some(if via {
+                opts.with_danger_tls_hostname_override(Some(tls_host.to_string()))
+            } else {
+                opts
+            })
+        }
+        SslMode::NoVerify => Some(
+            SslOpts::default()
+                .with_danger_accept_invalid_certs(true)
+                .with_danger_skip_domain_validation(true),
+        ),
+    }
+}
+
 /// Erreur du serveur telle quelle ; erreur réseau préfixée par `hôte:port`.
-fn connection_err(address: &str, e: mysql_async::Error) -> CoreError {
+/// Avec `verify_tls`, une erreur TLS suggère « SSL sans vérification ».
+fn connection_err(address: &str, verify_tls: bool, e: mysql_async::Error) -> CoreError {
     match e {
         mysql_async::Error::Server(s) => CoreError::Connection(s.message),
+        mysql_async::Error::Io(mysql_async::IoError::Tls(_)) if verify_tls => {
+            CoreError::Connection(format!("{address} : {e} {SELF_SIGNED_HINT}"))
+        }
         e => CoreError::Connection(format!("{address} : {e}")),
     }
 }
@@ -283,10 +328,11 @@ mod tests {
             file: None,
             group_id: None,
             color: None,
-            ssl: false,
+            ssl: SslMode::Off,
+            ssh: None,
         };
         let started = std::time::Instant::now();
-        let err = MySqlDriver::connect_with_timeout(&cfg, None, Duration::from_millis(200))
+        let err = MySqlDriver::connect_with_timeout(&cfg, None, None, Duration::from_millis(200))
             .await
             .err()
             .expect("la connexion doit expirer");
@@ -324,7 +370,7 @@ mod tests {
         // Le pool réinitialise chaque connexion rendue (COM_RESET_CONNECTION) :
         // `SET NAMES utf8mb4` doit être rejoué ensuite.
         for (cfg, pw) in docker_servers() {
-            let d = MySqlDriver::connect(&cfg, pw).await.unwrap();
+            let d = MySqlDriver::connect(&cfg, pw, None).await.unwrap();
             let mut conn = d.conn().await.unwrap();
             let q = "SELECT @@character_set_client, @@collation_connection";
             let before: Option<(String, String)> = conn.query_first(q).await.unwrap();
@@ -349,9 +395,10 @@ mod tests {
             file: None,
             group_id: None,
             color: None,
-            ssl: false,
+            ssl: SslMode::Off,
+            ssh: None,
         };
-        let opts = mysql_async::Opts::from(pool_opts(&cfg, None));
+        let opts = mysql_async::Opts::from(pool_opts(&cfg, None, None));
         // `setup` est rejoué après COM_RESET_CONNECTION, `init` non.
         assert_eq!(opts.setup(), ["SET NAMES utf8mb4".to_string()]);
         assert_eq!(opts.tcp_keepalive(), Some(KEEPALIVE_IDLE));
@@ -369,5 +416,28 @@ mod tests {
             }
         );
         assert_eq!(preview_cell(Some(My::NULL), Some(My::NULL)), Value::Null);
+    }
+
+    #[test]
+    fn ssl_opts_by_mode() {
+        assert!(ssl_opts(SslMode::Off, "h", false).is_none());
+        let v = ssl_opts(SslMode::Verify, "h", false).unwrap();
+        assert!(
+            !v.accept_invalid_certs()
+                && !v.skip_domain_validation()
+                && v.tls_hostname_override().is_none()
+        );
+        let n = ssl_opts(SslMode::NoVerify, "h", false).unwrap();
+        assert!(n.accept_invalid_certs() && n.skip_domain_validation());
+    }
+
+    #[test]
+    fn ssl_opts_verify_via_overrides_hostname() {
+        assert_eq!(
+            ssl_opts(SslMode::Verify, "db.example.com", true)
+                .unwrap()
+                .tls_hostname_override(),
+            Some("db.example.com")
+        );
     }
 }

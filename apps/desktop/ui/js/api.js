@@ -25,11 +25,21 @@ async function pickSqliteFile() {
   return typeof path === 'string' ? path : null;
 }
 
+/** Sélecteur de clé privée (dossier ~/.ssh par défaut) → chemin, ou null si annulé. */
+async function pickSshKey() {
+  if (!isTauri) return null;
+  let defaultPath;
+  try { defaultPath = `${await tauri.path.homeDir()}/.ssh`; } catch { defaultPath = undefined; }
+  const path = await tauri.dialog.open({ multiple: false, directory: false, defaultPath });
+  return typeof path === 'string' ? path : null;
+}
+
 export const api = {
   listConnections: () => invoke('list_connections'),
-  // password : null = inchangé, '' = supprimer, sinon nouveau mot de passe.
-  saveConnection: (connection, password = null) => invoke('save_connection', { connection, password }),
-  testConnection: (connection, password = null) => invoke('test_connection', { connection, password }),
+  // password / sshSecret : null = inchangé, '' = supprimer, sinon nouvelle valeur.
+  saveConnection: (connection, password = null, sshSecret = null) => invoke('save_connection', { connection, password, sshSecret }),
+  testConnection: (connection, password = null, sshSecret = null) => invoke('test_connection', { connection, password, sshSecret }),
+  trustSshHost: (host, port, publicKey) => invoke('trust_ssh_host', { host, port, publicKey }),
   parseConnectionUrl: (url) => invoke('parse_connection_url', { url }),
   connectionUrl: (id, withPassword = false) => invoke('connection_url', { id, withPassword }),
   deleteConnection: (id) => invoke('delete_connection', { id }),
@@ -43,4 +53,5 @@ export const api = {
   getPage: (sessionId, query) => invoke('get_page', { sessionId, query }),
   countRows: (sessionId, table) => invoke('count_rows', { sessionId, table }),
   pickSqliteFile,
+  pickSshKey,
 };

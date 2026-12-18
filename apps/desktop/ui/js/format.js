@@ -44,3 +44,11 @@ export function gridStatus({ columns, error, reachedCount, total, totalEstimated
 
 /** Texte comparable : minuscules, sans accents (« Élève » → « eleve »). */
 export const foldText = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+
+/** Texte de la barre d'état : nom de la connexion, suivi de « · SSH » si elle passe par un tunnel. */
+export function connectionLabel(connection) {
+  return connection.ssh ? `${connection.name} · SSH` : connection.name;
+}
+
+/** `hôte:port`, avec les adresses IPv6 entre crochets (`[::1]:22`). */
+export const formatHostPort = (host, port) => (String(host).includes(':') ? `[${host}]:${port}` : `${host}:${port}`);

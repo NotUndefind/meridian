@@ -24,6 +24,10 @@ tokio-postgres = "0.7"
 postgres-native-tls = "0.5"
 native-tls = "0.2"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "native-tls-tls"] }
+russh = "0.66"
+hmac = "0.12"
+sha1 = "0.10"
+base64 = "0.22"
 meridian-core = { path = "crates/core" }
 
 [profile.release]

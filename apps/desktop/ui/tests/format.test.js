@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatCell, formatCount, rowsStatus, gridStatus, foldText } from '../js/format.js';
+import { formatCell, formatCount, rowsStatus, gridStatus, foldText, formatHostPort } from '../js/format.js';
 
 test('formatCell', () => {
   assert.deepEqual(formatCell({ t: 'Null' }), { text: 'NULL', cls: 'null' });
@@ -50,4 +50,18 @@ test('gridStatus : chargement, erreur de première page, puis lignes', () => {
 test('gridStatus préfixe un total estimé', () => {
   const text = gridStatus({ columns: [{ name: 'a' }], error: null, reachedCount: 300, total: 1204000, totalEstimated: true });
   assert.match(text, /^300 \/ ~1\s204\s000 lignes$/u);
+});
+
+test('connectionLabel : « · SSH » seulement pour une connexion à tunnel', async () => {
+  const { connectionLabel } = await import('../js/format.js');
+  assert.equal(connectionLabel({ name: 'Prod', ssh: null }), 'Prod');
+  assert.equal(connectionLabel({ name: 'Prod' }), 'Prod');
+  assert.equal(connectionLabel({ name: 'Prod', ssh: { host: 'b' } }), 'Prod · SSH');
+});
+
+test('formatHostPort met les adresses IPv6 entre crochets', () => {
+  assert.equal(formatHostPort('bastion.exemple.com', 22), 'bastion.exemple.com:22');
+  assert.equal(formatHostPort('10.0.0.1', 2222), '10.0.0.1:2222');
+  assert.equal(formatHostPort('::1', 22), '[::1]:22');
+  assert.equal(formatHostPort('fe80::1', 2222), '[fe80::1]:2222');
 });
