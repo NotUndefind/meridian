@@ -69,7 +69,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
 
     const addButton = button('+ Ligne', { size: 'sm', onClick: () => addRow(entry) });
     const filterButton = button('Filtrer', { size: 'sm', attrs: { title: 'Filtrer (⌘F)' } });
-    const inspectorButton = button('◫', { size: 'sm', attrs: { title: 'Inspecteur de ligne', 'aria-pressed': 'false' } });
+    const inspectorButton = button('◫', { size: 'sm', attrs: { title: 'Inspecteur de ligne', 'aria-pressed': 'true' } });
     entry.filterBar = createFilterBar({
       columns: () => model.columns,
       onApply: async (filters) => {
@@ -82,6 +82,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     });
     filterButton.addEventListener('click', () => entry.filterBar.toggle());
     entry.inspector = createInspector();
+    entry.inspector.el.hidden = false; // ouvert par défaut
     inspectorButton.addEventListener('click', () => {
       entry.inspector.el.hidden = !entry.inspector.el.hidden;
       inspectorButton.setAttribute('aria-pressed', String(!entry.inspector.el.hidden));
@@ -139,7 +140,14 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       if (activeEntry() === entry) refreshStatus();
     }
 
-    const offModel = model.onChange(() => { ensureDraft(); refreshInspector(); });
+    // Sans sélection (ouverture, tri, filtre, rechargement), la première ligne est sélectionnée
+    // dès qu'elle est chargée, pour que l'inspecteur ait quelque chose à montrer.
+    function selectFirstRow() {
+      if (selection.rect || entry.draft?.newRows.length || !model.columns.length || !model.rowAt(0)) return;
+      selection.select(0, 0);
+    }
+
+    const offModel = model.onChange(() => { ensureDraft(); selectFirstRow(); refreshInspector(); });
     const offSelection = selection.onChange(refreshInspector);
 
     entry.el = h('div', { class: 'ws-tab' },
