@@ -115,9 +115,13 @@ pub fn split_statements(engine: Engine, sql: &str) -> Vec<StatementSpan> {
             cur.debut = Some(i);
         }
         let suivant = chars.get(i + 1).copied();
-        // commentaires : ne comptent pas comme du SQL
-        let commentaire_ligne =
-            (c == '-' && suivant == Some('-')) || (c == '#' && engine == Engine::MySql);
+        // commentaires : ne comptent pas comme du SQL. En MySQL, `--` n'ouvre un
+        // commentaire que suivi d'un blanc ou de la fin (`1--1` vaut 1 - -1).
+        let tiret_tiret = c == '-'
+            && suivant == Some('-')
+            && (engine != Engine::MySql
+                || matches!(chars.get(i + 2), None | Some(' ' | '\t' | '\n' | '\r')));
+        let commentaire_ligne = tiret_tiret || (c == '#' && engine == Engine::MySql);
         if commentaire_ligne {
             while i < n && chars[i] != '\n' {
                 i += 1;
@@ -126,6 +130,13 @@ pub fn split_statements(engine: Engine, sql: &str) -> Vec<StatementSpan> {
             continue;
         }
         if c == '/' && suivant == Some('*') {
+            // `/*! … */` (et `/*M! … */` MariaDB) : commentaire exécuté par MySQL.
+            if engine == Engine::MySql
+                && (chars.get(i + 2) == Some(&'!')
+                    || (chars.get(i + 2) == Some(&'M') && chars.get(i + 3) == Some(&'!')))
+            {
+                cur.a_du_sql = true;
+            }
             let mut profondeur = 1;
             i += 2;
             while i < n && profondeur > 0 {
@@ -174,6 +185,14 @@ pub fn split_statements(engine: Engine, sql: &str) -> Vec<StatementSpan> {
                     }
                 }
                 i = i.min(n);
+                cur.fin = i;
+            }
+            // Identifiant SQLite entre crochets, sans échappement.
+            '[' if engine == Engine::Sqlite => {
+                while i < n && chars[i] != ']' {
+                    i += 1;
+                }
+                i = (i + 1).min(n);
                 cur.fin = i;
             }
             '$' if engine == Engine::Postgres && (i == 0 || !est_mot(chars[i - 1])) => {
@@ -310,6 +329,42 @@ mod tests {
             assert_eq!(String::from_utf16(&utf16[s.start..s.end]).unwrap(), s.text);
         }
         assert_eq!(spans[1].start, 14); // 7 + `'` + é (1) + 😀 (2) + `';` + `\n`
+    }
+    #[test]
+    fn sqlite_bracket_identifiers() {
+        assert_eq!(
+            texts(Engine::Sqlite, "SELECT [a;b] FROM t; SELECT 2"),
+            ["SELECT [a;b] FROM t", "SELECT 2"]
+        );
+    }
+    #[test]
+    fn mysql_executable_comments_are_sql() {
+        assert_eq!(
+            texts(
+                Engine::MySql,
+                "/*!40101 SET NAMES utf8 */;\n/*M!100100 SET x = 1 */; SELECT 1"
+            ),
+            [
+                "/*!40101 SET NAMES utf8 */",
+                "/*M!100100 SET x = 1 */",
+                "SELECT 1"
+            ]
+        );
+        // Un commentaire ordinaire reste ignoré.
+        assert_eq!(texts(Engine::MySql, "/* x */; SELECT 1"), ["SELECT 1"]);
+    }
+    #[test]
+    fn mysql_double_dash_needs_a_space() {
+        assert_eq!(
+            texts(Engine::MySql, "SELECT 1--1; SELECT 2"),
+            ["SELECT 1--1", "SELECT 2"]
+        );
+        assert_eq!(
+            texts(Engine::MySql, "SELECT 1 -- c;d\n; SELECT 2\n--\tx;\n--"),
+            ["SELECT 1 -- c;d", "SELECT 2\n--\tx;\n--"]
+        );
+        // Ailleurs, `--` ouvre toujours un commentaire.
+        assert_eq!(texts(Engine::Postgres, "SELECT 1--1;\n; SELECT 2").len(), 2);
     }
     #[test]
     fn leading_comment_is_part_of_the_statement() {
