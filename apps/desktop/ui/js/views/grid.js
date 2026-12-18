@@ -1,5 +1,6 @@
 // Grille virtualisée : hauteur de ligne fixe, seules les lignes visibles (+ marge) sont dans le DOM.
 // Les pages sont demandées au modèle au défilement (une fois par frame) ; le tri se fait côté serveur.
+// Sélection rectangulaire : clic, ⇧-clic, ⌘A (grille focalisée) ; les cellules sélectionnées ont la classe is-selected.
 
 import { h, fill, button } from '../ui.js';
 import { errorMessage } from '../api.js';
@@ -11,8 +12,11 @@ const OVERSCAN = 12;   // lignes rendues au-dessus et au-dessous de la zone visi
 const COL_W = 180;
 const HEADER_H = 28;  // hauteur de .grid-header (en-tête collant au-dessus des lignes)
 
-/** Renvoie { el, show(), hide(), destroy() }. onError(err) affiche les erreurs de chargement. */
-export function createGrid({ model, onError }) {
+/**
+ * Renvoie { el, show(), hide(), destroy() }. onError(err) affiche les erreurs de chargement ;
+ * onContextMenu(e, { row, col }) est appelé au clic droit sur une cellule (sélectionnée au préalable).
+ */
+export function createGrid({ model, selection, onError, onContextMenu = () => {} }) {
   const header = h('div', { class: 'grid-header', role: 'row' });
   const body = h('div', { class: 'grid-body', role: 'rowgroup' });
   const message = h('div', { class: 'grid-message', role: 'status' }, 'Chargement…');
@@ -37,7 +41,8 @@ export function createGrid({ model, onError }) {
       return h('button', {
         type: 'button', class: 'grid-th', role: 'columnheader', 'aria-sort': dir || 'none',
         title: c.type_name ? `${c.name} — ${c.type_name}` : c.name,
-        onClick: () => { scroller.scrollTop = 0; model.toggleSort(c.name); },
+        // Les lignes changent de place : l'ancienne sélection n'a plus de sens.
+        onClick: () => { scroller.scrollTop = 0; selection.clear(); model.toggleSort(c.name); },
       },
       h('span', { class: 'grid-th-name' }, c.name),
       dir && h('span', { class: 'grid-th-sort', 'aria-hidden': 'true' }, dir === 'ascending' ? '▲' : '▼'));
@@ -49,19 +54,34 @@ export function createGrid({ model, onError }) {
     const values = model.rowAt(i);
     const style = `transform: translateY(${i * ROW_H - offset}px)`;
     if (!values) return h('div', { class: 'grid-row is-loading', role: 'row', style });
-    return h('div', { class: 'grid-row', role: 'row', style }, values.map((v) => {
+    return h('div', { class: 'grid-row', role: 'row', style, dataset: { row: i } }, values.map((v, j) => {
       const { text, cls } = formatCell(v);
-      return h('span', { class: cls ? `grid-td grid-td--${cls}` : 'grid-td', role: 'gridcell' }, text);
+      const selected = selection.has(i, j);
+      return h('span', {
+        class: `grid-td${cls ? ` grid-td--${cls}` : ''}${selected ? ' is-selected' : ''}`,
+        role: 'gridcell', 'aria-selected': selected ? 'true' : null, dataset: { col: j },
+      }, text);
     }));
+  }
+
+  // Nombre de lignes défilables. Un total estimé peut être trop bas : les lignes atteintes au-delà restent défilables.
+  function rowTotal() {
+    if (model.total == null) return model.rowCount;
+    return model.totalEstimated ? Math.max(model.total, model.rowCount) : model.total;
+  }
+
+  /** Cellule sous l'événement → { row, col } ou null (ligne en chargement, hors cellule). */
+  function cellAt(e) {
+    const td = e.target.closest?.('.grid-td');
+    const tr = td?.parentElement;
+    if (!td || !tr?.dataset.row) return null;
+    return { row: Number(tr.dataset.row), col: Number(td.dataset.col) };
   }
 
   function render() {
     if (el.hidden) return;
     renderHeader();
-    // Un total estimé peut être trop bas : les lignes atteintes au-delà restent défilables.
-    const count = model.total == null
-      ? model.rowCount
-      : model.totalEstimated ? Math.max(model.total, model.rowCount) : model.total;
+    const count = rowTotal();
     const top = scroller.scrollTop;
     const height = Math.max(0, scroller.clientHeight - HEADER_H);
     const metrics = scrollMetrics(count, ROW_H, height);
@@ -103,7 +123,37 @@ export function createGrid({ model, onError }) {
     else schedule();
   }
 
+  function onMouseDown(e) {
+    if (e.button !== 0) return;
+    const cell = cellAt(e);
+    if (!cell) return;
+    e.preventDefault(); // pas de sélection de texte native au ⇧-clic
+    scroller.focus({ preventScroll: true });
+    if (e.shiftKey) selection.extend(cell.row, cell.col);
+    else selection.select(cell.row, cell.col);
+  }
+
+  function onContext(e) {
+    const cell = cellAt(e);
+    if (!cell) return;
+    e.preventDefault();
+    scroller.focus({ preventScroll: true });
+    if (!selection.has(cell.row, cell.col)) selection.select(cell.row, cell.col);
+    onContextMenu(e, cell);
+  }
+
+  function onKeydown(e) {
+    if (e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      selection.selectAll(rowTotal(), model.columns.length);
+    }
+  }
+
   const unsubscribe = model.onChange(schedule);
+  const unsubscribeSelection = selection.onChange(schedule);
+  body.addEventListener('mousedown', onMouseDown);
+  body.addEventListener('contextmenu', onContext);
+  scroller.addEventListener('keydown', onKeydown);
   scroller.addEventListener('scroll', onScroll, { passive: true });
   const resize = new ResizeObserver(schedule);
   resize.observe(scroller);
@@ -114,6 +164,7 @@ export function createGrid({ model, onError }) {
     hide() { el.hidden = true; },
     destroy() {
       unsubscribe();
+      unsubscribeSelection();
       resize.disconnect();
       cancelAnimationFrame(frame);
       el.remove();
