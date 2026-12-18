@@ -19,8 +19,9 @@ pub fn save_connection(
     state: State<AppState>,
     connection: ConnectionConfig,
     password: Option<String>,
+    ssh_secret: Option<String>,
 ) -> Res<ConnectionConfig> {
-    state.save_connection(connection, password)
+    state.save_connection(connection, password, ssh_secret)
 }
 
 #[tauri::command]
@@ -28,8 +29,21 @@ pub async fn test_connection(
     state: State<'_, AppState>,
     connection: ConnectionConfig,
     password: Option<String>,
+    ssh_secret: Option<String>,
 ) -> Res<()> {
-    state.test_connection(connection, password).await
+    state
+        .test_connection(connection, password, ssh_secret)
+        .await
+}
+
+#[tauri::command]
+pub fn trust_ssh_host(
+    state: State<AppState>,
+    host: String,
+    port: u16,
+    public_key: String,
+) -> Res<()> {
+    state.trust_ssh_host(&host, port, &public_key)
 }
 
 #[tauri::command]

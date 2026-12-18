@@ -16,6 +16,7 @@ pub fn run() {
             commands::save_connection,
             commands::delete_connection,
             commands::test_connection,
+            commands::trust_ssh_host,
             commands::parse_connection_url,
             commands::connection_url,
             commands::list_groups,

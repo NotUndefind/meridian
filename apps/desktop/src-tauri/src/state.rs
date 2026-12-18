@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use meridian_core::driver::connect::Credentials;
 use meridian_core::error::CoreError;
 use meridian_core::model::{Page, PageQuery, RowCount, SchemaObjects, TableRef};
-use meridian_core::secrets::{db_password_key, KeychainSecrets, SecretStore};
+use meridian_core::secrets::{db_password_key, ssh_secret_key, KeychainSecrets, SecretStore};
 use meridian_core::session::SessionManager;
-use meridian_core::ssh::HostKeyFiles;
-use meridian_core::store::{ConnectionConfig, Engine, Group, Store};
+use meridian_core::ssh::{trust_host_key, HostKeyFiles};
+use meridian_core::store::{ConnectionConfig, Engine, Group, SshAuth, Store};
 use meridian_core::url::{self, ParsedUrl};
 use serde::Serialize;
 
@@ -17,6 +17,8 @@ use serde::Serialize;
 pub struct CommandError {
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 impl From<CoreError> for CommandError {
@@ -24,6 +26,7 @@ impl From<CoreError> for CommandError {
         Self {
             code: e.code().to_string(),
             message: e.to_string(),
+            details: e.details(),
         }
     }
 }
@@ -35,14 +38,14 @@ pub struct AppState {
     store: Mutex<Store>,
     sessions: SessionManager,
     secrets: Arc<dyn SecretStore>,
-    dir: PathBuf,
+    host_keys: HostKeyFiles,
 }
 
 impl AppState {
-    pub fn new(dir: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
+    pub fn new(dir: PathBuf, secrets: Arc<dyn SecretStore>, host_keys: HostKeyFiles) -> Self {
         Self {
             store: Mutex::new(Store::load(&dir)),
-            dir,
+            host_keys,
             sessions: SessionManager::new(),
             secrets,
         }
@@ -50,11 +53,22 @@ impl AppState {
 
     /// État de production : mots de passe dans le Trousseau macOS.
     pub fn load(dir: PathBuf) -> Self {
-        Self::new(dir, Arc::new(KeychainSecrets))
+        let host_keys = HostKeyFiles::system(&dir);
+        Self::new(dir, Arc::new(KeychainSecrets), host_keys)
     }
 
-    fn host_keys(&self) -> HostKeyFiles {
-        HostKeyFiles::system(&self.dir)
+    fn host_keys(&self) -> &HostKeyFiles {
+        &self.host_keys
+    }
+
+    /// Enregistre la clé d'hôte confirmée par l'utilisateur dans `<data_dir>/known_hosts`.
+    pub fn trust_ssh_host(
+        &self,
+        host: &str,
+        port: u16,
+        public_key: &str,
+    ) -> Result<(), CommandError> {
+        Ok(trust_host_key(&self.host_keys, host, port, public_key)?)
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -79,46 +93,93 @@ impl AppState {
         Ok(out)
     }
 
-    /// `password` : `None` laisse le secret inchangé, `Some("")` le supprime,
-    /// `Some(p)` l'écrit. SQLite n'a jamais de secret.
+    /// `password` et `ssh_secret` : `None` laisse le secret inchangé, `Some("")` le
+    /// supprime, `Some(s)` l'écrit. SQLite n'a jamais de secret. Le secret SSH est aussi
+    /// supprimé quand SSH disparaît ou que la méthode change sans nouveau secret : l'ancien
+    /// mot de passe ne doit jamais servir de phrase secrète (ni l'inverse).
     pub fn save_connection(
         &self,
         mut c: ConnectionConfig,
         password: Option<String>,
+        ssh_secret: Option<String>,
     ) -> Result<ConnectionConfig, CommandError> {
         if c.id.is_empty() {
             c.id = uuid::Uuid::new_v4().to_string();
         }
-        let is_new = !self.store().connections().iter().any(|x| x.id == c.id);
-        let key = db_password_key(&c.id);
-        let mut written = false;
-        if c.engine == Engine::Sqlite {
-            self.secrets.delete(&key)?;
-        } else {
-            match password.as_deref() {
+        let previous = self
+            .store()
+            .connections()
+            .iter()
+            .find(|x| x.id == c.id)
+            .cloned();
+        let db_key = db_password_key(&c.id);
+        let ssh_key = ssh_secret_key(&c.id);
+        let old_db = self.secrets.get(&db_key)?;
+        let old_ssh = self.secrets.get(&ssh_key)?;
+
+        let result = self
+            .write_secrets(
+                &c,
+                previous.as_ref(),
+                password,
+                ssh_secret,
+                &db_key,
+                &ssh_key,
+            )
+            .and_then(|()| self.update_store(|s| Ok(s.upsert_connection(c))));
+        if result.is_err() {
+            // Meilleur effort : remettre le Trousseau dans son état d'avant.
+            for (key, old) in [(&db_key, old_db), (&ssh_key, old_ssh)] {
+                let _ = match (previous.is_some(), old) {
+                    (true, Some(v)) => self.secrets.set(key, &v),
+                    _ => self.secrets.delete(key),
+                };
+            }
+        }
+        result
+    }
+
+    fn write_secrets(
+        &self,
+        c: &ConnectionConfig,
+        previous: Option<&ConnectionConfig>,
+        password: Option<String>,
+        ssh_secret: Option<String>,
+        db_key: &str,
+        ssh_key: &str,
+    ) -> Result<(), CommandError> {
+        let sqlite = c.engine == Engine::Sqlite;
+        let apply = |key: &str, value: Option<String>| -> Result<(), CommandError> {
+            match value.as_deref() {
                 None => {}
-                Some("") => self.secrets.delete(&key)?,
-                Some(p) => {
-                    self.secrets.set(&key, p)?;
-                    written = true;
-                }
+                Some("") => self.secrets.delete(key)?,
+                Some(v) => self.secrets.set(key, v)?,
             }
+            Ok(())
+        };
+        if sqlite {
+            self.secrets.delete(db_key)?;
+        } else {
+            apply(db_key, password)?;
         }
-        match self.update_store(|s| Ok(s.upsert_connection(c))) {
-            Ok(saved) => Ok(saved),
-            Err(e) => {
-                if is_new && written {
-                    // Meilleur effort : ne pas laisser un secret orphelin.
-                    let _ = self.secrets.delete(&key);
-                }
-                Err(e)
-            }
+        let method = |cfg: &ConnectionConfig| {
+            cfg.ssh
+                .as_ref()
+                .map(|s| matches!(s.auth, SshAuth::Password))
+        };
+        let method_changed = method(c) != previous.and_then(method);
+        if sqlite || c.ssh.is_none() || (method_changed && ssh_secret.is_none()) {
+            self.secrets.delete(ssh_key)?;
+        } else {
+            apply(ssh_key, ssh_secret)?;
         }
+        Ok(())
     }
 
     pub fn delete_connection(&self, id: &str) -> Result<(), CommandError> {
         self.update_store(|s| s.delete_connection(id))?;
         self.secrets.delete(&db_password_key(id))?;
+        self.secrets.delete(&ssh_secret_key(id))?;
         Ok(())
     }
 
@@ -129,22 +190,34 @@ impl AppState {
         Ok(self.secrets.get(&db_password_key(&cfg.id))?)
     }
 
+    fn stored_ssh_secret(&self, cfg: &ConnectionConfig) -> Result<Option<String>, CommandError> {
+        if cfg.ssh.is_none() {
+            return Ok(None);
+        }
+        Ok(self.secrets.get(&ssh_secret_key(&cfg.id))?)
+    }
+
     pub async fn test_connection(
         &self,
         c: ConnectionConfig,
         password: Option<String>,
+        ssh_secret: Option<String>,
     ) -> Result<(), CommandError> {
         let known = !c.id.is_empty() && self.store().connections().iter().any(|x| x.id == c.id);
         let password = match password {
             None if known => self.stored_password(&c)?,
             other => other.filter(|p| !p.is_empty()),
         };
+        let ssh_secret = match ssh_secret {
+            None if known => self.stored_ssh_secret(&c)?,
+            other => other.filter(|p| !p.is_empty()),
+        };
         // Le driver est lâché aussitôt : aucune session n'est créée.
         let creds = Credentials {
             db_password: password,
-            ssh_secret: None,
+            ssh_secret,
         };
-        let connected = meridian_core::driver::connect(&c, creds, &self.host_keys()).await?;
+        let connected = meridian_core::driver::connect(&c, creds, self.host_keys()).await?;
         drop(connected);
         Ok(())
     }
@@ -189,11 +262,12 @@ impl AppState {
         // Le verrou est relâché avant tout `.await`.
         let cfg = self.find_connection(connection_id)?;
         let password = self.stored_password(&cfg)?;
+        let ssh_secret = self.stored_ssh_secret(&cfg)?;
         let creds = Credentials {
             db_password: password,
-            ssh_secret: None,
+            ssh_secret,
         };
-        Ok(self.sessions.open(&cfg, creds, &self.host_keys()).await?)
+        Ok(self.sessions.open(&cfg, creds, self.host_keys()).await?)
     }
 
     pub async fn disconnect(&self, session_id: &str) {
@@ -243,19 +317,28 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meridian_core::secrets::{db_password_key, MemorySecrets};
+    use meridian_core::secrets::{db_password_key, ssh_secret_key, MemorySecrets};
+    use meridian_core::ssh::HostKeyInfo;
     use meridian_core::store::{Engine, SslMode};
+    use meridian_core::store::{SshAuth, SshConfig};
     use std::path::Path;
     use tempfile::TempDir;
 
+    fn files(dir: &Path) -> HostKeyFiles {
+        HostKeyFiles {
+            user: None,
+            app: dir.join("known_hosts"),
+        }
+    }
+
     fn mem_state(dir: &Path) -> AppState {
-        AppState::new(dir.into(), Arc::new(MemorySecrets::default()))
+        AppState::new(dir.into(), Arc::new(MemorySecrets::default()), files(dir))
     }
 
     fn state_with_memory() -> (AppState, Arc<MemorySecrets>, TempDir) {
         let dir = tempdir();
         let secrets = Arc::new(MemorySecrets::default());
-        let st = AppState::new(dir.path().into(), secrets.clone());
+        let st = AppState::new(dir.path().into(), secrets.clone(), files(dir.path()));
         (st, secrets, dir)
     }
 
@@ -336,7 +419,7 @@ mod tests {
         let d = tempdir();
         let st = mem_state(d.path());
         let (_fixture, path) = fixture_with_table("users", 5);
-        let c = st.save_connection(sqlite_cfg(path), None).unwrap();
+        let c = st.save_connection(sqlite_cfg(path), None, None).unwrap();
         let sid = st.connect(&c.id).await.unwrap();
         let objs = st.list_objects(&sid, "main").await.unwrap();
         assert_eq!(objs[0].objects[0].name, "users");
@@ -367,7 +450,7 @@ mod tests {
         let st = mem_state(d.path());
         let missing = d.path().join("absent.db");
         let c = st
-            .save_connection(sqlite_cfg(missing.clone()), None)
+            .save_connection(sqlite_cfg(missing.clone()), None, None)
             .unwrap();
         let e = st.connect(&c.id).await.unwrap_err();
         assert_eq!(e.code, "connection");
@@ -389,7 +472,7 @@ mod tests {
             })
             .unwrap();
         let c = st
-            .save_connection(sqlite_cfg("/x.db".into()), None)
+            .save_connection(sqlite_cfg("/x.db".into()), None, None)
             .unwrap();
         assert!(!c.id.is_empty() && !g.id.is_empty());
         let reloaded = mem_state(d.path());
@@ -416,7 +499,7 @@ mod tests {
         let (_d, st) = state_with_failing_save();
         for _ in 0..2 {
             assert_eq!(
-                st.save_connection(sqlite_cfg("/x.db".into()), None)
+                st.save_connection(sqlite_cfg("/x.db".into()), None, None)
                     .unwrap_err()
                     .code,
                 "corrupt"
@@ -447,7 +530,7 @@ mod tests {
             .unwrap();
         let mut cfg = sqlite_cfg("/x.db".into());
         cfg.group_id = Some(g.id.clone());
-        let c = st.save_connection(cfg, None).unwrap();
+        let c = st.save_connection(cfg, None, None).unwrap();
         // Un dossier non vide à la place du fichier final fait échouer le rename.
         std::fs::remove_file(d.path().join("connections.json")).unwrap();
         std::fs::create_dir_all(d.path().join("connections.json").join("bloque")).unwrap();
@@ -464,7 +547,7 @@ mod tests {
         let d = tempdir();
         let st = mem_state(d.path());
         let (_fixture, path) = fixture_with_table("big", MAX_PAGE_LIMIT as usize + 5);
-        let c = st.save_connection(sqlite_cfg(path), None).unwrap();
+        let c = st.save_connection(sqlite_cfg(path), None, None).unwrap();
         let sid = st.connect(&c.id).await.unwrap();
         let p = st
             .get_page(&sid, page_query("big", 0, u32::MAX))
@@ -477,7 +560,9 @@ mod tests {
     #[test]
     fn password_goes_to_secret_store_not_disk() {
         let (st, secrets, dir) = state_with_memory();
-        let c = st.save_connection(pg_cfg(), Some("s3cret".into())).unwrap();
+        let c = st
+            .save_connection(pg_cfg(), Some("s3cret".into()), None)
+            .unwrap();
         assert_eq!(
             secrets.get(&db_password_key(&c.id)).unwrap().as_deref(),
             Some("s3cret")
@@ -489,18 +574,22 @@ mod tests {
     #[test]
     fn save_without_password_keeps_secret_and_empty_deletes_it() {
         let (st, secrets, _d) = state_with_memory();
-        let c = st.save_connection(pg_cfg(), Some("s3cret".into())).unwrap();
+        let c = st
+            .save_connection(pg_cfg(), Some("s3cret".into()), None)
+            .unwrap();
         let key = db_password_key(&c.id);
-        let c = st.save_connection(c, None).unwrap();
+        let c = st.save_connection(c, None, None).unwrap();
         assert_eq!(secrets.get(&key).unwrap().as_deref(), Some("s3cret"));
-        st.save_connection(c, Some(String::new())).unwrap();
+        st.save_connection(c, Some(String::new()), None).unwrap();
         assert_eq!(secrets.get(&key).unwrap(), None);
     }
 
     #[test]
     fn delete_connection_deletes_secret() {
         let (st, secrets, _d) = state_with_memory();
-        let c = st.save_connection(pg_cfg(), Some("s3cret".into())).unwrap();
+        let c = st
+            .save_connection(pg_cfg(), Some("s3cret".into()), None)
+            .unwrap();
         st.delete_connection(&c.id).unwrap();
         assert_eq!(secrets.get(&db_password_key(&c.id)).unwrap(), None);
     }
@@ -511,10 +600,12 @@ mod tests {
         std::fs::write(d.path().join("connections.json"), "{ pas du json").unwrap();
         std::fs::create_dir(d.path().join("connections.json.bak")).unwrap();
         let secrets = Arc::new(MemorySecrets::default());
-        let st = AppState::new(d.path().into(), secrets.clone());
+        let st = AppState::new(d.path().into(), secrets.clone(), files(d.path()));
         let mut cfg = pg_cfg();
         cfg.id = "new-id".into();
-        assert!(st.save_connection(cfg, Some("s3cret".into())).is_err());
+        assert!(st
+            .save_connection(cfg, Some("s3cret".into()), None)
+            .is_err());
         assert_eq!(secrets.get(&db_password_key("new-id")).unwrap(), None);
     }
 
@@ -524,7 +615,8 @@ mod tests {
         let mut cfg = sqlite_cfg("/x.db".into());
         cfg.id = "lite".into();
         secrets.set(&db_password_key("lite"), "old").unwrap();
-        st.save_connection(cfg, Some("s3cret".into())).unwrap();
+        st.save_connection(cfg, Some("s3cret".into()), None)
+            .unwrap();
         assert_eq!(secrets.get(&db_password_key("lite")).unwrap(), None);
     }
 
@@ -532,7 +624,7 @@ mod tests {
     fn connection_url_with_and_without_password() {
         let (st, _s, _d) = state_with_memory();
         let c = st
-            .save_connection(pg_cfg(), Some("p@ss:w/rd".into()))
+            .save_connection(pg_cfg(), Some("p@ss:w/rd".into()), None)
             .unwrap();
         let without = st.connection_url(&c.id, false).unwrap();
         assert!(!without.contains("p@ss") && !without.contains("p%40ss"));
@@ -557,13 +649,228 @@ mod tests {
     async fn test_connection_opens_no_session() {
         let (st, _s, d) = state_with_memory();
         let (_fixture, path) = fixture_with_table("t", 1);
-        assert!(st.test_connection(sqlite_cfg(path), None).await.is_ok());
+        assert!(st
+            .test_connection(sqlite_cfg(path), None, None)
+            .await
+            .is_ok());
         let missing = d.path().join("absent.db");
         let e = st
-            .test_connection(sqlite_cfg(missing), None)
+            .test_connection(sqlite_cfg(missing), None, None)
             .await
             .unwrap_err();
         assert_eq!(e.code, "connection");
         assert!(st.list_connections().is_empty());
+    }
+
+    fn ssh_cfg(auth: SshAuth) -> ConnectionConfig {
+        let mut c = pg_cfg();
+        c.ssh = Some(SshConfig {
+            host: "bastion".into(),
+            port: Some(2222),
+            user: "me".into(),
+            auth,
+        });
+        c
+    }
+
+    fn key_auth() -> SshAuth {
+        SshAuth::Key { path: "/k".into() }
+    }
+
+    #[test]
+    fn saves_ssh_secret_under_its_own_key() {
+        let (st, secrets, dir) = state_with_memory();
+        let c = st
+            .save_connection(
+                ssh_cfg(SshAuth::Password),
+                Some("dbpw".into()),
+                Some("pw".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            secrets.get(&ssh_secret_key(&c.id)).unwrap().as_deref(),
+            Some("pw")
+        );
+        assert_eq!(
+            secrets.get(&db_password_key(&c.id)).unwrap().as_deref(),
+            Some("dbpw")
+        );
+        let json = std::fs::read_to_string(dir.path().join("connections.json")).unwrap();
+        assert!(!json.contains("\"pw\""));
+    }
+
+    #[test]
+    fn none_keeps_and_empty_deletes_ssh_secret() {
+        let (st, secrets, _d) = state_with_memory();
+        let c = st
+            .save_connection(ssh_cfg(SshAuth::Password), None, Some("pw".into()))
+            .unwrap();
+        let key = ssh_secret_key(&c.id);
+        let c = st.save_connection(c, None, None).unwrap();
+        assert_eq!(secrets.get(&key).unwrap().as_deref(), Some("pw"));
+        st.save_connection(c, None, Some(String::new())).unwrap();
+        assert_eq!(secrets.get(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn removing_ssh_deletes_its_secret() {
+        let (st, secrets, _d) = state_with_memory();
+        let c = st
+            .save_connection(ssh_cfg(SshAuth::Password), None, Some("pw".into()))
+            .unwrap();
+        let mut plain = c.clone();
+        plain.ssh = None;
+        // L'interface envoie `null` quand SSH est désactivé.
+        st.save_connection(plain, None, None).unwrap();
+        assert_eq!(secrets.get(&ssh_secret_key(&c.id)).unwrap(), None);
+    }
+
+    #[test]
+    fn changing_ssh_method_without_secret_deletes_it() {
+        let (st, secrets, _d) = state_with_memory();
+        let c = st
+            .save_connection(ssh_cfg(SshAuth::Password), None, Some("pw".into()))
+            .unwrap();
+        let mut keyed = c.clone();
+        keyed.ssh.as_mut().unwrap().auth = key_auth();
+        st.save_connection(keyed, None, None).unwrap();
+        assert_eq!(secrets.get(&ssh_secret_key(&c.id)).unwrap(), None);
+    }
+
+    #[test]
+    fn same_ssh_method_keeps_secret_when_none() {
+        let (st, secrets, _d) = state_with_memory();
+        let c = st
+            .save_connection(ssh_cfg(key_auth()), None, Some("kp".into()))
+            .unwrap();
+        let mut other = c.clone();
+        other.ssh.as_mut().unwrap().auth = SshAuth::Key {
+            path: "/autre".into(),
+        };
+        st.save_connection(other, None, None).unwrap();
+        assert_eq!(
+            secrets.get(&ssh_secret_key(&c.id)).unwrap().as_deref(),
+            Some("kp")
+        );
+    }
+
+    #[test]
+    fn sqlite_deletes_both_secrets() {
+        let (st, secrets, _d) = state_with_memory();
+        let mut cfg = sqlite_cfg("/x.db".into());
+        cfg.id = "lite".into();
+        secrets.set(&db_password_key("lite"), "a").unwrap();
+        secrets.set(&ssh_secret_key("lite"), "b").unwrap();
+        st.save_connection(cfg, Some("x".into()), Some("y".into()))
+            .unwrap();
+        assert_eq!(secrets.get(&db_password_key("lite")).unwrap(), None);
+        assert_eq!(secrets.get(&ssh_secret_key("lite")).unwrap(), None);
+    }
+
+    #[test]
+    fn delete_connection_deletes_ssh_secret() {
+        let (st, secrets, _d) = state_with_memory();
+        let c = st
+            .save_connection(
+                ssh_cfg(SshAuth::Password),
+                Some("d".into()),
+                Some("pw".into()),
+            )
+            .unwrap();
+        st.delete_connection(&c.id).unwrap();
+        assert_eq!(secrets.get(&ssh_secret_key(&c.id)).unwrap(), None);
+        assert_eq!(secrets.get(&db_password_key(&c.id)).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    fn set_readonly(dir: &Path, ro: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if ro { 0o555 } else { 0o755 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_save_of_new_connection_removes_written_secrets() {
+        let (st, secrets, dir) = state_with_memory();
+        set_readonly(dir.path(), true);
+        let mut cfg = ssh_cfg(SshAuth::Password);
+        cfg.id = "new-id".into();
+        let r = st.save_connection(cfg, Some("d".into()), Some("pw".into()));
+        set_readonly(dir.path(), false);
+        assert!(r.is_err());
+        assert_eq!(secrets.get(&db_password_key("new-id")).unwrap(), None);
+        assert_eq!(secrets.get(&ssh_secret_key("new-id")).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_save_of_existing_connection_restores_secrets() {
+        let (st, secrets, dir) = state_with_memory();
+        let c = st
+            .save_connection(
+                ssh_cfg(SshAuth::Password),
+                Some("d".into()),
+                Some("pw".into()),
+            )
+            .unwrap();
+        let mut keyed = c.clone();
+        keyed.ssh.as_mut().unwrap().auth = key_auth();
+        set_readonly(dir.path(), true);
+        let r = st.save_connection(keyed, Some("d2".into()), Some("kp".into()));
+        set_readonly(dir.path(), false);
+        assert!(r.is_err());
+        assert_eq!(
+            secrets.get(&ssh_secret_key(&c.id)).unwrap().as_deref(),
+            Some("pw")
+        );
+        assert_eq!(
+            secrets.get(&db_password_key(&c.id)).unwrap().as_deref(),
+            Some("d")
+        );
+        let reloaded = AppState::new(dir.path().into(), secrets.clone(), files(dir.path()));
+        assert_eq!(
+            reloaded.list_connections()[0].ssh.as_ref().unwrap().auth,
+            SshAuth::Password
+        );
+    }
+
+    #[test]
+    fn unknown_host_error_carries_details() {
+        let info = HostKeyInfo {
+            host: "bastion".into(),
+            port: 2222,
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            public_key: "ssh-ed25519 AAAA".into(),
+        };
+        let e = CommandError::from(CoreError::SshUnknownHost(info.clone()));
+        assert_eq!(e.code, "ssh_unknown_host");
+        assert_eq!(e.details, Some(serde_json::to_value(&info).unwrap()));
+        let plain = CommandError::from(CoreError::NotFound("x".into()));
+        assert_eq!(plain.details, None);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("details"));
+    }
+
+    const ED_A: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIrPreuz/28ywUr6IQA3Dtq8oTQ6I2q594UH3+Sawpv7";
+
+    #[test]
+    fn trust_ssh_host_writes_app_known_hosts() {
+        let (st, _s, dir) = state_with_memory();
+        st.trust_ssh_host("bastion", 2222, ED_A).unwrap();
+        let txt = std::fs::read_to_string(dir.path().join("known_hosts")).unwrap();
+        assert!(txt.contains("[bastion]:2222 ssh-ed25519 "), "{txt}");
+    }
+
+    #[test]
+    fn trust_ssh_host_rejects_garbage() {
+        let (st, _s, _d) = state_with_memory();
+        assert_eq!(
+            st.trust_ssh_host("bastion", 22, "pas une clé")
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
     }
 }
