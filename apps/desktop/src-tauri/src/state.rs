@@ -31,6 +31,17 @@ impl From<CoreError> for CommandError {
     }
 }
 
+/// Vrai si les deux connexions utilisent SSH avec la même méthode (mot de passe ou clé).
+/// Seule cette égalité autorise à réutiliser un secret SSH enregistré.
+fn same_ssh_method(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
+    match (&a.ssh, &b.ssh) {
+        (Some(x), Some(y)) => {
+            matches!(x.auth, SshAuth::Password) == matches!(y.auth, SshAuth::Password)
+        }
+        _ => false,
+    }
+}
+
 /// Nombre maximal de lignes renvoyées par `get_page`, quoi que demande l'interface.
 pub const MAX_PAGE_LIMIT: u32 = 1000;
 
@@ -162,12 +173,7 @@ impl AppState {
         } else {
             apply(db_key, password)?;
         }
-        let method = |cfg: &ConnectionConfig| {
-            cfg.ssh
-                .as_ref()
-                .map(|s| matches!(s.auth, SshAuth::Password))
-        };
-        let method_changed = method(c) != previous.and_then(method);
+        let method_changed = !previous.is_some_and(|p| same_ssh_method(c, p));
         if sqlite || c.ssh.is_none() || (method_changed && ssh_secret.is_none()) {
             self.secrets.delete(ssh_key)?;
         } else {
@@ -190,11 +196,53 @@ impl AppState {
         Ok(self.secrets.get(&db_password_key(&cfg.id))?)
     }
 
+    /// Secret SSH enregistré, seulement si `cfg` utilise SSH.
     fn stored_ssh_secret(&self, cfg: &ConnectionConfig) -> Result<Option<String>, CommandError> {
         if cfg.ssh.is_none() {
             return Ok(None);
         }
         Ok(self.secrets.get(&ssh_secret_key(&cfg.id))?)
+    }
+
+    /// Identifiants d'un test : une valeur saisie l'emporte ; sinon, pour une connexion
+    /// connue, le secret enregistré. Le secret SSH n'est réutilisé que si la méthode
+    /// enregistrée est celle soumise (jamais un mot de passe comme phrase secrète, ni
+    /// l'inverse).
+    fn credentials_for_test(
+        &self,
+        c: &ConnectionConfig,
+        password: Option<String>,
+        ssh_secret: Option<String>,
+    ) -> Result<Credentials, CommandError> {
+        let stored = if c.id.is_empty() {
+            None
+        } else {
+            self.store()
+                .connections()
+                .iter()
+                .find(|x| x.id == c.id)
+                .cloned()
+        };
+        let db_password = match (password, &stored) {
+            (None, Some(_)) => self.stored_password(c)?,
+            (other, _) => other.filter(|p| !p.is_empty()),
+        };
+        let ssh_secret = match (ssh_secret, &stored) {
+            (None, Some(prev)) if same_ssh_method(c, prev) => self.stored_ssh_secret(c)?,
+            (None, _) => None,
+            (other, _) => other.filter(|p| !p.is_empty()),
+        };
+        Ok(Credentials {
+            db_password,
+            ssh_secret,
+        })
+    }
+
+    fn credentials_for_connect(&self, cfg: &ConnectionConfig) -> Result<Credentials, CommandError> {
+        Ok(Credentials {
+            db_password: self.stored_password(cfg)?,
+            ssh_secret: self.stored_ssh_secret(cfg)?,
+        })
     }
 
     pub async fn test_connection(
@@ -203,20 +251,8 @@ impl AppState {
         password: Option<String>,
         ssh_secret: Option<String>,
     ) -> Result<(), CommandError> {
-        let known = !c.id.is_empty() && self.store().connections().iter().any(|x| x.id == c.id);
-        let password = match password {
-            None if known => self.stored_password(&c)?,
-            other => other.filter(|p| !p.is_empty()),
-        };
-        let ssh_secret = match ssh_secret {
-            None if known => self.stored_ssh_secret(&c)?,
-            other => other.filter(|p| !p.is_empty()),
-        };
+        let creds = self.credentials_for_test(&c, password, ssh_secret)?;
         // Le driver est lâché aussitôt : aucune session n'est créée.
-        let creds = Credentials {
-            db_password: password,
-            ssh_secret,
-        };
         let connected = meridian_core::driver::connect(&c, creds, self.host_keys()).await?;
         drop(connected);
         Ok(())
@@ -261,12 +297,7 @@ impl AppState {
     pub async fn connect(&self, connection_id: &str) -> Result<String, CommandError> {
         // Le verrou est relâché avant tout `.await`.
         let cfg = self.find_connection(connection_id)?;
-        let password = self.stored_password(&cfg)?;
-        let ssh_secret = self.stored_ssh_secret(&cfg)?;
-        let creds = Credentials {
-            db_password: password,
-            ssh_secret,
-        };
+        let creds = self.credentials_for_connect(&cfg)?;
         Ok(self.sessions.open(&cfg, creds, self.host_keys()).await?)
     }
 
@@ -872,5 +903,90 @@ mod tests {
                 .code,
             "invalid"
         );
+    }
+
+    #[test]
+    fn same_ssh_method_helper() {
+        let pw = ssh_cfg(SshAuth::Password);
+        let key = ssh_cfg(key_auth());
+        let other_key = ssh_cfg(SshAuth::Key {
+            path: "/autre".into(),
+        });
+        let none = pg_cfg();
+        assert!(same_ssh_method(&pw, &pw));
+        assert!(same_ssh_method(&key, &other_key));
+        assert!(!same_ssh_method(&pw, &key));
+        assert!(!same_ssh_method(&key, &pw));
+        assert!(!same_ssh_method(&none, &pw));
+        assert!(!same_ssh_method(&pw, &none));
+        assert!(!same_ssh_method(&none, &none));
+    }
+
+    #[test]
+    fn test_credentials_never_reuse_secret_after_method_change() {
+        let (st, _s, _d) = state_with_memory();
+        let c = st
+            .save_connection(
+                ssh_cfg(SshAuth::Password),
+                Some("d".into()),
+                Some("pw".into()),
+            )
+            .unwrap();
+        // Même méthode : secret enregistré.
+        let creds = st.credentials_for_test(&c, None, None).unwrap();
+        assert_eq!(creds.ssh_secret.as_deref(), Some("pw"));
+        assert_eq!(creds.db_password.as_deref(), Some("d"));
+        // Mot de passe -> clé : l'ancien mot de passe ne sert pas de phrase secrète.
+        let mut keyed = c.clone();
+        keyed.ssh.as_mut().unwrap().auth = key_auth();
+        assert_eq!(
+            st.credentials_for_test(&keyed, None, None)
+                .unwrap()
+                .ssh_secret,
+            None
+        );
+        // Une valeur saisie reste utilisée telle quelle.
+        let typed = st
+            .credentials_for_test(&keyed, None, Some("kp".into()))
+            .unwrap();
+        assert_eq!(typed.ssh_secret.as_deref(), Some("kp"));
+        // SSH retiré.
+        let mut plain = c.clone();
+        plain.ssh = None;
+        assert_eq!(
+            st.credentials_for_test(&plain, None, None)
+                .unwrap()
+                .ssh_secret,
+            None
+        );
+    }
+
+    #[test]
+    fn test_credentials_never_send_passphrase_as_password() {
+        let (st, _s, _d) = state_with_memory();
+        let c = st
+            .save_connection(ssh_cfg(key_auth()), None, Some("phrase".into()))
+            .unwrap();
+        let mut pw = c.clone();
+        pw.ssh.as_mut().unwrap().auth = SshAuth::Password;
+        assert_eq!(
+            st.credentials_for_test(&pw, None, None).unwrap().ssh_secret,
+            None
+        );
+    }
+
+    #[test]
+    fn connect_credentials_carry_stored_ssh_secret() {
+        let (st, _s, _d) = state_with_memory();
+        let c = st
+            .save_connection(
+                ssh_cfg(SshAuth::Password),
+                Some("d".into()),
+                Some("pw".into()),
+            )
+            .unwrap();
+        let creds = st.credentials_for_connect(&c).unwrap();
+        assert_eq!(creds.ssh_secret.as_deref(), Some("pw"));
+        assert_eq!(creds.db_password.as_deref(), Some("d"));
     }
 }
