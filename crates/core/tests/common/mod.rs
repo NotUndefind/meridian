@@ -1,7 +1,11 @@
 //! Configuration des bases Docker de test (voir `docker-compose.test.yml`).
 #![allow(dead_code)]
 
-use meridian_core::store::ConnectionConfig;
+use std::path::{Path, PathBuf};
+
+use meridian_core::error::CoreError;
+use meridian_core::ssh::{open_tunnel, trust_host_key, HostKeyFiles};
+use meridian_core::store::{ConnectionConfig, SshAuth, SshConfig};
 use meridian_core::url::parse_connection_url;
 
 fn config_from_env(var: &str, default: &str) -> (ConnectionConfig, Option<String>) {
@@ -30,4 +34,47 @@ pub fn mariadb_config() -> (ConnectionConfig, Option<String>) {
         "MERIDIAN_TEST_MARIADB",
         "mysql://meridian:meridian@127.0.0.1:53307/meridian",
     )
+}
+
+/// Bastion SSH de test (`MERIDIAN_TEST_SSH`, défaut `127.0.0.1:52222`, user `meridian`).
+pub fn ssh_config(auth: SshAuth) -> SshConfig {
+    let addr = std::env::var("MERIDIAN_TEST_SSH").unwrap_or_else(|_| "127.0.0.1:52222".into());
+    let (host, port) = addr
+        .rsplit_once(':')
+        .unwrap_or_else(|| panic!("MERIDIAN_TEST_SSH doit être de la forme hôte:port : {addr}"));
+    SshConfig {
+        host: host.to_string(),
+        port: Some(port.parse().expect("port SSH de test invalide")),
+        user: "meridian".into(),
+        auth,
+    }
+}
+
+/// Chemin d'un fichier de `tests/fixtures/sshd`.
+pub fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/sshd")
+        .join(name)
+}
+
+/// Fichiers `known_hosts` vides (pas de fichier utilisateur).
+pub fn empty_host_keys(dir: &Path) -> HostKeyFiles {
+    HostKeyFiles {
+        user: None,
+        app: dir.join("known_hosts"),
+    }
+}
+
+/// Fichiers `known_hosts` où la clé du bastion de test est déjà approuvée.
+pub async fn trusted_host_keys(dir: &Path) -> HostKeyFiles {
+    let files = empty_host_keys(dir);
+    let ssh = ssh_config(SshAuth::Password);
+    match open_tunnel(&ssh, Some("meridian"), "postgres", 5432, &files).await {
+        Err(CoreError::SshUnknownHost(info)) => {
+            trust_host_key(&files, &info.host, info.port, &info.public_key).unwrap()
+        }
+        Err(e) => panic!("attendu SshUnknownHost, obtenu {e:?}"),
+        Ok(_) => panic!("attendu SshUnknownHost, le tunnel s'est ouvert"),
+    }
+    files
 }
