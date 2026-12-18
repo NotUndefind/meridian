@@ -5,7 +5,10 @@ mod common;
 use meridian_core::driver::mysql::MySqlDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
-use meridian_core::model::{ObjectKind, PageQuery, RowCount, Sort, TableRef, Value};
+use meridian_core::model::{
+    Assign, Change, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, RowCount, Sort, TableRef,
+    Value,
+};
 use meridian_core::store::{ConnectionConfig, SslMode};
 use serde_json::json;
 
@@ -54,6 +57,8 @@ async fn objects_lists_tables_then_views() {
         let list: Vec<_> = objs[0]
             .objects
             .iter()
+            // Les tables `edit_*` sont créées par les tests d'écriture.
+            .filter(|o| !o.name.starts_with("edit_"))
             .map(|o| (o.name.as_str(), o.kind))
             .collect();
         assert_eq!(
@@ -272,5 +277,209 @@ async fn via_connects_to_local_address() {
         MySqlDriver::connect(&cfg, pw, Some(via))
             .await
             .unwrap_or_else(|e| panic!("{server} : {e:?}"));
+    }
+}
+
+fn filter(column: &str, op: FilterOp, value: &str) -> Filter {
+    Filter {
+        column: column.into(),
+        op,
+        value: value.into(),
+    }
+}
+
+fn set(column: &str, value: &str) -> Assign {
+    Assign {
+        column: column.into(),
+        value: Some(value.into()),
+    }
+}
+
+fn key_id(id: i64) -> Vec<KeyPart> {
+    vec![KeyPart {
+        column: "id".into(),
+        value: Value::Int(id),
+    }]
+}
+
+fn edit_table(name: &str) -> TableRef {
+    TableRef {
+        database: Some("meridian".into()),
+        schema: None,
+        name: name.into(),
+    }
+}
+
+async fn ids_of(d: &MySqlDriver, t: TableRef, filters: Vec<Filter>) -> Vec<Value> {
+    let mut q = by_id(t, 300);
+    q.filters = filters;
+    let page = d.page(&q).await.unwrap();
+    let i = page.columns.iter().position(|c| c.name == "id").unwrap();
+    page.rows.iter().map(|r| r[i].clone()).collect()
+}
+
+async fn column_values(d: &MySqlDriver, t: TableRef, name: &str) -> Vec<Value> {
+    let page = d.page(&by_id(t, 300)).await.unwrap();
+    let i = page.columns.iter().position(|c| c.name == name).unwrap();
+    page.rows.iter().map(|r| r[i].clone()).collect()
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_filters() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let one = vec![Value::Int(1)];
+        for f in [
+            filter("ubig", FilterOp::Eq, "18446744073709551615"),
+            filter("e", FilterOp::Eq, "ok"),
+            filter("s", FilterOp::Contains, "ÉMOJI"),
+        ] {
+            assert_eq!(
+                ids_of(&d, tricky(), vec![f.clone()]).await,
+                one,
+                "{server} {f:?}"
+            );
+        }
+        assert_eq!(
+            ids_of(&d, tricky(), vec![filter("at", FilterOp::IsNull, "")]).await,
+            vec![Value::Int(2)],
+            "{server}"
+        );
+        assert_eq!(
+            d.count(&tricky(), &[filter("at", FilterOp::IsNull, "")])
+                .await
+                .unwrap(),
+            RowCount {
+                rows: 1,
+                estimated: false
+            },
+            "{server}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_primary_key_and_editable() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        assert_eq!(d.primary_key(&tricky()).await.unwrap(), ["id"], "{server}");
+        assert!(
+            d.primary_key(&edit_table("v_tricky"))
+                .await
+                .unwrap()
+                .is_empty(),
+            "{server}"
+        );
+        let page = d.page(&by_id(tricky(), 300)).await.unwrap();
+        let editable = |n: &str| page.columns.iter().find(|c| c.name == n).unwrap().editable;
+        assert!(!editable("b"), "{server}");
+        for n in ["j", "at", "e", "flag"] {
+            assert!(editable(n), "{server} {n}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn update_with_same_value_is_found() {
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS edit_same; \
+             CREATE TABLE edit_same (id INT PRIMARY KEY, n VARCHAR(10)); \
+             INSERT INTO edit_same VALUES (1, 'a')",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        d.apply(
+            &edit_table("edit_same"),
+            &[Change::Update {
+                key: key_id(1),
+                set: vec![set("n", "a")],
+            }],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{server}: {e:?}"));
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_apply_batch_and_rollback() {
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS edit_batch; \
+             CREATE TABLE edit_batch (id INT PRIMARY KEY, n VARCHAR(10)); \
+             INSERT INTO edit_batch VALUES (1, 'a')",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let t = edit_table("edit_batch");
+        d.apply(
+            &t,
+            &[
+                Change::Insert {
+                    values: vec![set("id", "2"), set("n", "b")],
+                },
+                Change::Delete { key: key_id(1) },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            column_values(&d, t.clone(), "id").await,
+            [Value::Int(2)],
+            "{server}"
+        );
+        let err = d
+            .apply(
+                &t,
+                &[
+                    Change::Update {
+                        key: key_id(2),
+                        set: vec![set("n", "c")],
+                    },
+                    Change::Delete { key: key_id(99) },
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Query(_)), "{server}: {err:?}");
+        assert_eq!(
+            column_values(&d, t, "n").await,
+            [Value::Text("b".into())],
+            "{server}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_insert_default_values() {
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS edit_def; \
+             CREATE TABLE edit_def (id INT AUTO_INCREMENT PRIMARY KEY, n VARCHAR(5) DEFAULT 'x')",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let t = edit_table("edit_def");
+        d.apply(&t, &[Change::Insert { values: vec![] }])
+            .await
+            .unwrap();
+        assert_eq!(
+            column_values(&d, t.clone(), "id").await,
+            [Value::Int(1)],
+            "{server}"
+        );
+        assert_eq!(
+            column_values(&d, t, "n").await,
+            [Value::Text("x".into())],
+            "{server}"
+        );
     }
 }

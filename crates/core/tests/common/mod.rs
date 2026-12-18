@@ -93,3 +93,23 @@ pub async fn pg_batch(sql: &str) {
     tokio::spawn(conn);
     client.batch_execute(sql).await.unwrap();
 }
+
+/// Exécute `sql` (plusieurs instructions possibles) sur la base MySQL ou
+/// MariaDB de test, par une connexion directe hors pilote.
+pub async fn mysql_batch(cfg: (ConnectionConfig, Option<String>), sql: &str) {
+    use mysql_async::prelude::Queryable;
+    let (cfg, password) = cfg;
+    let opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(cfg.host.as_deref().unwrap_or("127.0.0.1"))
+        .tcp_port(cfg.port.unwrap_or(3306))
+        .user(cfg.user)
+        .pass(password)
+        .db_name(cfg.database)
+        .prefer_socket(false);
+    let mut conn = mysql_async::Conn::new(opts).await.unwrap();
+    // Instructions séparées par `;` : une requête texte par instruction.
+    for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        conn.query_drop(stmt).await.unwrap();
+    }
+    conn.disconnect().await.unwrap();
+}

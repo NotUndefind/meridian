@@ -5,18 +5,22 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts};
+use mysql_async::{
+    Conn, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, TxOpts,
+};
 use tokio::sync::Semaphore;
 
 pub use value::mysql_to_value;
 
-use super::{Driver, SELF_SIGNED_HINT};
+use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
     Change, Column, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount, SchemaObjects,
     TableRef, Value,
 };
-use crate::sql::{count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection};
+use crate::sql::{
+    build_change, count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection,
+};
 use crate::store::{ConnectionConfig, SslMode};
 
 const DEFAULT_PORT: u16 = 3306;
@@ -112,6 +116,8 @@ fn pool_opts(
         .pass(password)
         .db_name(cfg.database.clone())
         .prefer_socket(false)
+        // Une valeur réécrite à l'identique compte comme ligne trouvée (sinon 0 ligne affectée).
+        .client_found_rows(true)
         .ssl_opts(ssl_opts(cfg.ssl, host, via.is_some()))
         // `setup` (et non `init`) : rejoué aussi après la réinitialisation d'une connexion rendue au pool.
         .setup(vec!["SET NAMES utf8mb4"])
@@ -150,6 +156,22 @@ fn connection_err(address: &str, verify_tls: bool, e: mysql_async::Error) -> Cor
         }
         e => CoreError::Connection(format!("{address} : {e}")),
     }
+}
+
+/// Paramètres positionnels : jamais d'interpolation dans le SQL.
+fn to_params(params: &[Option<String>]) -> Params {
+    if params.is_empty() {
+        return Params::Empty;
+    }
+    Params::Positional(
+        params
+            .iter()
+            .map(|p| match p {
+                Some(s) => mysql_async::Value::Bytes(s.clone().into_bytes()),
+                None => mysql_async::Value::NULL,
+            })
+            .collect(),
+    )
 }
 
 fn query_err(e: mysql_async::Error) -> CoreError {
@@ -219,7 +241,7 @@ impl Driver for MySqlDriver {
             .map(|c| Column {
                 name: c.name_str().into_owned(),
                 type_name: value::type_name(c),
-                editable: false,
+                editable: !value::is_binary(c) && value::type_name(c) != "vector",
             })
             .collect();
         let projected: Vec<(String, Projection)> = columns
@@ -236,7 +258,7 @@ impl Driver for MySqlDriver {
             .collect();
         let built = select_page_projected(&MySql, q, &projected);
         let rows: Vec<Row> = conn
-            .exec_iter(built.sql, ())
+            .exec_iter(built.sql.as_str(), to_params(&built.params))
             .await
             .map_err(query_err)?
             .collect_and_drop()
@@ -272,31 +294,65 @@ impl Driver for MySqlDriver {
         })
     }
 
-    async fn primary_key(&self, _t: &TableRef) -> Result<Vec<String>> {
-        Ok(vec![])
+    async fn primary_key(&self, t: &TableRef) -> Result<Vec<String>> {
+        let mut conn = self.conn().await?;
+        conn.exec(
+            "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
+             WHERE CONSTRAINT_NAME = 'PRIMARY' \
+               AND TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
+             ORDER BY ORDINAL_POSITION",
+            (t.database.as_deref(), t.name.as_str()),
+        )
+        .await
+        .map_err(query_err)
     }
 
-    async fn apply(&self, _t: &TableRef, _changes: &[Change]) -> Result<()> {
-        Err(CoreError::Unsupported(
-            "Édition pas encore prise en charge".into(),
-        ))
+    async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let built = changes
+            .iter()
+            .map(|c| build_change(&MySql, t, c))
+            .collect::<Result<Vec<_>>>()?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .await
+            .map_err(query_err)?;
+        let outcome = async {
+            for (i, (change, b)) in changes.iter().zip(&built).enumerate() {
+                tx.exec_drop(b.sql.as_str(), to_params(&b.params))
+                    .await
+                    .map_err(query_err)?;
+                if !matches!(change, Change::Insert { .. }) && tx.affected_rows() != 1 {
+                    return Err(row_gone_error(i));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => tx.commit().await.map_err(query_err),
+            Err(e) => {
+                // Échec du rollback ignoré : l'erreur d'origine est plus utile.
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
-        if !filters.is_empty() {
-            return Err(CoreError::Unsupported(
-                "Filtres pas encore pris en charge".into(),
-            ));
-        }
         // Pris avant la connexion : un comptage en attente n'occupe pas le pool.
         let _slot = self
             .count_slots
             .acquire()
             .await
             .expect("le sémaphore n'est jamais fermé");
+        let built = count_rows(&MySql, t, filters);
         let mut conn = self.conn().await?;
         let n: Option<u64> = conn
-            .query_first(count_rows(&MySql, t, &[]).sql)
+            .exec_first(built.sql.as_str(), to_params(&built.params))
             .await
             .map_err(query_err)?;
         Ok(RowCount {
