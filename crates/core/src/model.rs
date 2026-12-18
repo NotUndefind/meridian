@@ -80,12 +80,42 @@ pub struct Sort {
     pub descending: bool,
 }
 
+/// Opérateur d'un filtre de colonne.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Contains,
+    NotContains,
+    StartsWith,
+    EndsWith,
+    IsNull,
+    IsNotNull,
+    In,
+}
+
+/// Règle de filtrage ; les règles d'une requête sont combinées par AND.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Filter {
+    pub column: String,
+    pub op: FilterOp,
+    #[serde(default)]
+    pub value: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageQuery {
     pub table: TableRef,
     pub sort: Vec<Sort>,
     pub offset: u64,
     pub limit: u32,
+    #[serde(default)]
+    pub filters: Vec<Filter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -11,6 +11,10 @@ pub trait Dialect: Send + Sync {
     fn text_cast(&self, expr: &str) -> String {
         expr.to_string()
     }
+    /// Opérateur de comparaison de texte avec motif (`ESCAPE '!'` ajouté par l'appelant).
+    fn like_op(&self) -> &'static str {
+        "LIKE"
+    }
     /// Taille en octets d'une valeur binaire.
     fn byte_length(&self, expr: &str) -> String;
     /// `n` premiers octets d'une valeur binaire, en hexadécimal minuscule.
@@ -50,6 +54,9 @@ impl Dialect for Postgres {
     }
     fn text_cast(&self, expr: &str) -> String {
         format!("{expr}::text")
+    }
+    fn like_op(&self) -> &'static str {
+        "ILIKE"
     }
     fn byte_length(&self, expr: &str) -> String {
         format!("octet_length({expr})")

@@ -433,7 +433,7 @@ impl Driver for PostgresDriver {
             });
         }
         let n: i64 = client
-            .query_one(&count_rows(&Postgres, t).sql, &[])
+            .query_one(&count_rows(&Postgres, t, &[]).sql, &[])
             .await
             .map_err(query_err)?
             .get(0);

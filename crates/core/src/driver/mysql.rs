@@ -279,7 +279,7 @@ impl Driver for MySqlDriver {
             .expect("le sémaphore n'est jamais fermé");
         let mut conn = self.conn().await?;
         let n: Option<u64> = conn
-            .query_first(count_rows(&MySql, t).sql)
+            .query_first(count_rows(&MySql, t, &[]).sql)
             .await
             .map_err(query_err)?;
         Ok(RowCount {

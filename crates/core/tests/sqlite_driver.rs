@@ -20,6 +20,7 @@ fn q(name: &str, offset: u64, limit: u32) -> PageQuery {
         sort: vec![],
         offset,
         limit,
+        filters: vec![],
     }
 }
 

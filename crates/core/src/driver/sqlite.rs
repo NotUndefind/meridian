@@ -184,7 +184,7 @@ impl Driver for SqliteDriver {
     }
 
     async fn count(&self, t: &TableRef) -> Result<RowCount> {
-        let built = count_rows(&Sqlite, t);
+        let built = count_rows(&Sqlite, t, &[]);
         run_blocking(self.count_conn(), move |conn| {
             let n: i64 = conn
                 .query_row(&built.sql, [], |r| r.get(0))
@@ -281,6 +281,7 @@ mod tests {
             sort: vec![],
             offset: 0,
             limit: 300,
+            filters: vec![],
         };
         let page = tokio::time::timeout(Duration::from_secs(2), drv.page(&query)).await;
         let count_done_early = counting.is_finished();

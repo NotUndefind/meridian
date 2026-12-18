@@ -37,6 +37,7 @@ fn by_id(t: TableRef) -> PageQuery {
         }],
         offset: 0,
         limit: 300,
+        filters: vec![],
     }
 }
 

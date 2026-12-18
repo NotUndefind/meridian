@@ -457,6 +457,7 @@ mod tests {
             sort: vec![],
             offset,
             limit,
+            filters: vec![],
         }
     }
 

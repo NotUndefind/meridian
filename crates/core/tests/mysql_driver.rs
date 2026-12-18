@@ -40,6 +40,7 @@ fn by_id(t: TableRef, limit: u32) -> PageQuery {
         }],
         offset: 0,
         limit,
+        filters: vec![],
     }
 }
 
