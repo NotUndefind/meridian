@@ -12,7 +12,8 @@ use tokio_postgres::{Client, NoTls};
 use super::{Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Column, DbObject, ObjectKind, Page, PageQuery, RowCount, SchemaObjects, TableRef, Value,
+    Change, Column, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount, SchemaObjects,
+    TableRef, Value,
 };
 use crate::sql::{
     count_rows, qualified_table, select_page_projected, Dialect, Postgres, Projection,
@@ -363,6 +364,7 @@ impl Driver for PostgresDriver {
             .map(|c| Column {
                 name: c.name().to_string(),
                 type_name: type_name(c.type_()),
+                editable: false,
             })
             .collect();
         let projected: Vec<(String, Projection)> = columns
@@ -416,7 +418,22 @@ impl Driver for PostgresDriver {
         })
     }
 
-    async fn count(&self, t: &TableRef) -> Result<RowCount> {
+    async fn primary_key(&self, _t: &TableRef) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+
+    async fn apply(&self, _t: &TableRef, _changes: &[Change]) -> Result<()> {
+        Err(CoreError::Unsupported(
+            "Édition pas encore prise en charge".into(),
+        ))
+    }
+
+    async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
+        if !filters.is_empty() {
+            return Err(CoreError::Unsupported(
+                "Filtres pas encore pris en charge".into(),
+            ));
+        }
         let client = self.client_for(t, Purpose::Count).await?;
         let estimate: Option<f64> = client
             .query_opt(

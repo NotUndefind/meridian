@@ -144,11 +144,11 @@ async fn huge_bytea_only_previewed() {
 async fn count_estimates_big_tables() {
     let _g = BACKENDS.read().await;
     let d = driver().await;
-    let big = d.count(&table("public", "big")).await.unwrap();
+    let big = d.count(&table("public", "big"), &[]).await.unwrap();
     assert!(big.estimated, "{big:?}");
     assert!(big.rows > 900_000, "{big:?}");
     assert_eq!(
-        d.count(&table("public", "tricky")).await.unwrap(),
+        d.count(&table("public", "tricky"), &[]).await.unwrap(),
         RowCount {
             rows: 2,
             estimated: false

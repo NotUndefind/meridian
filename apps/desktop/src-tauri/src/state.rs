@@ -355,7 +355,7 @@ impl AppState {
             .sessions
             .driver(session_id)
             .await?
-            .count(&table)
+            .count(&table, &[])
             .await?)
     }
 }

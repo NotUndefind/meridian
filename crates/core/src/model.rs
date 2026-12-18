@@ -72,6 +72,8 @@ pub struct SchemaObjects {
 pub struct Column {
     pub name: String,
     pub type_name: String,
+    /// Faux pour les colonnes que l'éditeur ne sait pas modifier (binaires).
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

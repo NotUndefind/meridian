@@ -168,7 +168,7 @@ async fn page_reports_has_more_and_count() {
         assert_eq!(page.rows.len(), 1, "{server}");
         assert!(page.has_more, "{server}");
         assert_eq!(
-            d.count(&tricky()).await.unwrap(),
+            d.count(&tricky(), &[]).await.unwrap(),
             RowCount {
                 rows: 2,
                 estimated: false
@@ -213,7 +213,7 @@ async fn slow_counts_leave_connections_for_pages() {
         let counts: Vec<_> = (0..4)
             .map(|_| {
                 let d = d.clone();
-                tokio::spawn(async move { d.count(&tricky()).await })
+                tokio::spawn(async move { d.count(&tricky(), &[]).await })
             })
             .collect();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

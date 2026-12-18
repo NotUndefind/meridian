@@ -13,7 +13,8 @@ pub use value::mysql_to_value;
 use super::{Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Column, DbObject, ObjectKind, Page, PageQuery, RowCount, SchemaObjects, TableRef, Value,
+    Change, Column, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount, SchemaObjects,
+    TableRef, Value,
 };
 use crate::sql::{count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection};
 use crate::store::{ConnectionConfig, SslMode};
@@ -218,6 +219,7 @@ impl Driver for MySqlDriver {
             .map(|c| Column {
                 name: c.name_str().into_owned(),
                 type_name: value::type_name(c),
+                editable: false,
             })
             .collect();
         let projected: Vec<(String, Projection)> = columns
@@ -270,7 +272,22 @@ impl Driver for MySqlDriver {
         })
     }
 
-    async fn count(&self, t: &TableRef) -> Result<RowCount> {
+    async fn primary_key(&self, _t: &TableRef) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+
+    async fn apply(&self, _t: &TableRef, _changes: &[Change]) -> Result<()> {
+        Err(CoreError::Unsupported(
+            "Édition pas encore prise en charge".into(),
+        ))
+    }
+
+    async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
+        if !filters.is_empty() {
+            return Err(CoreError::Unsupported(
+                "Filtres pas encore pris en charge".into(),
+            ));
+        }
         // Pris avant la connexion : un comptage en attente n'occupe pas le pool.
         let _slot = self
             .count_slots
