@@ -20,12 +20,13 @@ const TIP_MS = 2500;
 /**
  * Renvoie { el, show(), hide(), destroy(), refresh(), scrollToTop(), focus(), commitEditor() }.
  * - draft() → brouillon courant ou null (lecture seule tant qu'il n'existe pas) ; kind : 'table' | 'view' ;
+ * - saving() → true pendant un enregistrement (brouillon verrouillé) ;
  * - onError(err) affiche les erreurs de chargement ;
  * - onContextMenu(e, { row, col }) au clic droit sur une cellule (sélectionnée au préalable) ;
  * - onDelete() sur ⌫ / Suppr (grille focalisée) ; beforeSort() → Promise<boolean> (garde du brouillon).
  */
 export function createGrid({
-  model, selection, draft = () => null, kind = 'table', onError,
+  model, selection, draft = () => null, saving = () => false, kind = 'table', onError,
   onContextMenu = () => {}, onDelete = () => {}, beforeSort = async () => true,
 }) {
   const header = h('div', { class: 'grid-header', role: 'row' });
@@ -123,13 +124,13 @@ export function createGrid({
     const disp = displayRow(i, d?.newRows ?? []);
     const column = model.columns[j];
     if (disp.kind === 'new') {
-      const reason = readOnlyReason({ kind, draft: d, col: j, value: undefined });
+      const reason = readOnlyReason({ kind, draft: d, col: j, value: undefined, saving: saving() });
       if (reason) return { reason };
       return { target: { kind: 'new', id: disp.id }, column, original: undefined, text: disp.texts.has(j) ? disp.texts.get(j) : null };
     }
     const values = model.rowAt(disp.index);
     if (!values) return null;
-    const reason = readOnlyReason({ kind, draft: d, col: j, value: values[j] });
+    const reason = readOnlyReason({ kind, draft: d, col: j, value: values[j], saving: saving() });
     if (reason) return { reason };
     if (d.isDeleted(values)) return { reason: 'Ligne marquée pour suppression' };
     return { target: { kind: 'row', values, index: disp.index }, column, original: values[j], text: d.cell(values, j).text };
@@ -177,6 +178,7 @@ export function createGrid({
   /** Valide l'éditeur ouvert. → true si rien n'est ouvert ou si la saisie est enregistrée dans le brouillon. */
   function commitEditor({ focusGrid = false, keepOnError = true } = {}) {
     if (!editing) return true;
+    if (saving()) { closeEditor({ focusGrid }); return false; } // brouillon verrouillé : saisie abandonnée
     const { input, initial, target, col, column, original } = editing;
     if (input.value === initial) { closeEditor({ focusGrid }); return true; } // inchangé (NULL / DEFAULT laissés vides compris)
     const res = normalizeInput(column, original, input.value);

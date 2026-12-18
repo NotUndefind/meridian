@@ -166,3 +166,12 @@ test('editorText : NULL vide, booléens en true/false', () => {
   assert.equal(editorText('0', columns[0], I('1')), '0');
   assert.equal(editorText('abc', columns[1], T('a')), 'abc');
 });
+
+test('readOnlyReason : brouillon verrouillé pendant l\'enregistrement', () => {
+  const d = createDraft({ columns, primaryKey: ['id'] });
+  assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 1, value: T('a'), saving: true }), 'Enregistrement…');
+  assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 1, value: undefined, saving: true }), 'Enregistrement…');
+  assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 1, value: T('a'), saving: false }), null);
+  // Une vue reste une vue.
+  assert.equal(readOnlyReason({ kind: 'view', draft: d, col: 1, saving: true }), 'Lecture seule : vue');
+});

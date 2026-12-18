@@ -45,9 +45,13 @@ export function rowsInRect(rect, newRows, rowAt) {
   return out;
 }
 
-/** Pourquoi la cellule n'est pas éditable (null si elle l'est). value undefined = cellule d'une nouvelle ligne. */
-export function readOnlyReason({ kind, draft, col, value }) {
+/**
+ * Pourquoi la cellule n'est pas éditable (null si elle l'est). value undefined = cellule d'une nouvelle ligne.
+ * saving : un enregistrement est en cours, le brouillon est verrouillé jusqu'à la réponse.
+ */
+export function readOnlyReason({ kind, draft, col, value, saving = false }) {
   if (kind === 'view') return 'Lecture seule : vue';
+  if (saving) return 'Enregistrement…';
   if (!draft) return 'Lecture seule : chargement de la clé primaire…';
   if (draft.readOnly) return 'Lecture seule : table sans clé primaire';
   if (!draft.canEdit(col, value)) return 'Type non éditable';

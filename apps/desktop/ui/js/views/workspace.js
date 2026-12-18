@@ -43,7 +43,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   const statusbar = createStatusbar({
     connection,
     onSave: () => save(activeEntry()),
-    onDiscard: () => activeEntry()?.draft?.discard(),
+    onDiscard: () => discard(activeEntry()),
   });
   const stage = h('div', { class: 'ws-stage' });
   const empty = h('div', { class: 'empty ws-empty' },
@@ -73,7 +73,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     entry.filterBar = createFilterBar({
       columns: () => model.columns,
       onApply: async (filters) => {
-        if (!(await guardDraft(entry.draft, confirmDiscard))) return;
+        if (!(await guard(entry))) return;
         filterButton.textContent = filters.length ? `Filtrer (${filters.length})` : 'Filtrer';
         filterButton.classList.toggle('is-active', filters.length > 0);
         selection.clear();
@@ -88,10 +88,10 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       refreshInspector();
     });
     entry.grid = createGrid({
-      model, selection, kind: o.kind, draft: () => entry.draft, onError: showError,
+      model, selection, kind: o.kind, draft: () => entry.draft, saving: () => entry.saving, onError: showError,
       onContextMenu: (e) => openCellMenu(entry, e),
       onDelete: () => deleteRows(entry),
-      beforeSort: () => guardDraft(entry.draft, confirmDiscard),
+      beforeSort: () => guard(entry),
     });
 
     function refreshInspector() {
@@ -99,10 +99,14 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     }
 
     function syncToolbar() {
-      const readOnly = !entry.draft || entry.draft.readOnly;
+      const readOnly = !entry.draft || entry.draft.readOnly || entry.saving;
       addButton.disabled = readOnly;
-      addButton.title = readOnly ? readOnlyReason({ kind: entry.kind, draft: entry.draft, col: 0 }) : 'Ajouter une ligne';
+      addButton.title = readOnly
+        ? readOnlyReason({ kind: entry.kind, draft: entry.draft, col: 0, saving: entry.saving })
+        : 'Ajouter une ligne';
     }
+    entry.syncToolbar = syncToolbar;
+    entry.refreshInspector = refreshInspector;
     syncToolbar();
 
     // Le brouillon a besoin des colonnes (première page) et de la clé primaire (appel séparé).
@@ -133,7 +137,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       h('div', { class: 'ws-tab-body' }, entry.grid.el, entry.inspector.el));
     entry.show = () => { entry.el.hidden = false; entry.grid.show(); };
     entry.hide = () => { entry.el.hidden = true; entry.grid.hide(); };
-    entry.destroy = () => { offModel(); offSelection(); entry.grid.destroy(); entry.el.remove(); };
+    entry.destroy = () => { entry.destroyed = true; offModel(); offSelection(); entry.grid.destroy(); entry.el.remove(); };
 
     if (o.kind === 'table') {
       api.primaryKey(sessionId, table).then((pk) => {
@@ -192,13 +196,27 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   /** Brouillon modifiable, sinon toast avec la raison et null. */
   function writableDraft(entry) {
     const { draft } = entry;
-    if (draft && !draft.readOnly) return draft;
-    toast(readOnlyReason({ kind: entry.kind, draft, col: 0 }), 'orange');
+    if (draft && !draft.readOnly && !entry.saving) return draft;
+    toast(readOnlyReason({ kind: entry.kind, draft, col: 0, saving: entry.saving }), 'orange');
     return null;
+  }
+
+  /** Jette le brouillon (⌘Z, « Annuler ») ; refusé pendant un enregistrement. */
+  function discard(entry) {
+    if (!entry?.draft?.count) return;
+    if (entry.saving) { toast('Enregistrement…', 'orange'); return; }
+    entry.draft.discard();
+  }
+
+  /** Garde du tri et des filtres : refusée pendant un enregistrement, sinon confirmation si brouillon non vide. */
+  async function guard(entry) {
+    if (entry.saving) { toast('Enregistrement…', 'orange'); return false; }
+    return guardDraft(entry.draft, confirmDiscard);
   }
 
   /** Saisie (texte brut ou null) → brouillon, après normalizeInput. → { ok, error }. */
   function commitText(entry, target, col, raw, original) {
+    if (entry.saving) { toast('Enregistrement…', 'orange'); return { ok: false, error: 'Enregistrement…' }; }
     const res = normalizeInput(entry.model.columns[col], original, raw);
     if (!res.ok) { toast(res.error, 'red'); return res; }
     if (target.kind === 'new') entry.draft.setNewCell(target.id, col, res.text);
@@ -249,7 +267,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       if (t.kind === 'row' && draft.isDeleted(t.values)) continue;
       for (let j = rect.left; j <= last; j++) {
         const value = t.kind === 'row' ? t.values[j] : undefined;
-        if (readOnlyReason({ kind: entry.kind, draft, col: j, value })) continue;
+        if (readOnlyReason({ kind: entry.kind, draft, col: j, value, saving: entry.saving })) continue;
         commitText(entry, t, j, null, value);
       }
     }
@@ -273,7 +291,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
           const value = editorText(text, c, undefined);
           return {
             display: set ? draftDisplay(text, c, undefined) : { text: 'DEFAULT', cls: 'default' },
-            editable: !readOnlyReason({ kind, draft, col: j, value: undefined }),
+            editable: !readOnlyReason({ kind, draft, col: j, value: undefined, saving: entry.saving }),
             edited: false,
             value,
             placeholder: !set ? 'DEFAULT' : text === null ? 'NULL' : '',
@@ -295,7 +313,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
         const value = editorText(cell.text, c, values[j]);
         return {
           display: cell.edited ? draftDisplay(cell.text, c, values[j]) : formatCell(values[j]),
-          editable: !deleted && !readOnlyReason({ kind, draft, col: j, value: values[j] }),
+          editable: !deleted && !readOnlyReason({ kind, draft, col: j, value: values[j], saving: entry.saving }),
           edited: cell.edited,
           value,
           placeholder: cell.text === null ? 'NULL' : '',
@@ -306,22 +324,36 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     };
   }
 
-  /** ⌘S / « Valider » : envoie le brouillon de l'onglet ; en cas d'échec, il est conservé. */
+  /** Verrouille / déverrouille le brouillon de l'onglet (édition refusée pendant l'enregistrement). */
+  function setSaving(entry, value) {
+    entry.saving = value;
+    entry.syncToolbar();
+    entry.refreshInspector();
+  }
+
+  /**
+   * ⌘S / « Valider » : envoie le brouillon de l'onglet ; en cas d'échec, il est conservé.
+   * Pendant l'envoi, toute édition est refusée : le discard() du succès ne peut pas jeter une saisie non envoyée.
+   * Onglet fermé ou session déconnectée entre-temps : ni rechargement ni toast.
+   */
   async function save(entry) {
     if (!entry?.draft || entry.saving) return;
     if (!entry.grid.commitEditor() || !entry.inspector.commit()) return; // saisie en cours refusée
     if (!entry.draft.count) return;
-    entry.saving = true;
+    setSaving(entry, true);
+    let res;
     try {
-      const res = await saveDraft(entry.draft, {
+      res = await saveDraft(entry.draft, {
         apply: (changes) => api.applyChanges(sessionId, entry.table, changes),
-        reload: () => { entry.selection.clear(); entry.model.reload(); },
+        reload: () => { if (!entry.destroyed) { entry.selection.clear(); entry.model.reload(); } },
       });
-      if (res.ok) toast(savedText(res.count), 'green');
-      else showError(res.error);
     } finally {
       entry.saving = false;
     }
+    if (entry.destroyed) return;
+    setSaving(entry, false);
+    if (res.ok) toast(savedText(res.count), 'green');
+    else showError(res.error);
   }
 
   async function closeTab(key) {
@@ -368,7 +400,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     if (action === 'undo') {
       if (isTextField(e.target)) return; // le champ annule sa propre frappe
       e.preventDefault();
-      entry?.draft?.discard();
+      discard(entry);
       return;
     }
     e.preventDefault();
