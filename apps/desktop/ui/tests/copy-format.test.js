@@ -17,7 +17,7 @@ test('TSV : NULL, tabulation et guillemets', () => {
 test('TSV : booléens, flottants, binaire', () => {
   assert.equal(
     toTSV(cols, [[{ t: 'Bool', v: true }, { t: 'Float', v: 1.5 }], [{ t: 'Bytes', v: { len: 2 } }, { t: 'Json', v: { a: 1 } }]]),
-    'true\t1.5\n‹2 octets›\t{"a":1}',
+    'true\t1.5\n‹2 octets›\t"{""a"":1}"',
   );
 });
 
