@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   changesLabel, statusText, savedText, discardText, displayRow, tableRect, rowsInRect,
-  readOnlyReason, draftDisplay, editorText, editorChanged, needsTextarea, shortcut, gridKey, isTextField, saveDraft, guardDraft,
+  readOnlyReason, draftDisplay, editorText, editorChanged, needsTextarea, sameColumns, shortcut, gridKey, isTextField, saveDraft, guardDraft,
 } from '../js/editing.js';
 import { createDraft } from '../js/draft-model.js';
 
@@ -45,12 +45,32 @@ test('tableRect : ignore les nouvelles lignes et ramène aux indices de la table
 test('rowsInRect : cibles des lignes du rectangle, lignes non chargées sautées', () => {
   const news = [{ id: 1, texts: new Map() }];
   const rows = [row('10'), undefined, row('12')];
-  const got = rowsInRect({ top: 0, bottom: 3, left: 0, right: 0 }, news, (i) => rows[i]);
+  const { targets: got, complete } = rowsInRect({ top: 0, bottom: 3, left: 0, right: 0 }, news, (i) => rows[i]);
   assert.deepEqual(got.map((t) => t.kind), ['new', 'row', 'row']);
   assert.equal(got[0].id, 1);
   assert.equal(got[1].values, rows[0]);
   assert.equal(got[2].values, rows[2]);
-  assert.deepEqual(rowsInRect(null, news, () => undefined), []);
+  assert.equal(complete, false); // la ligne 1 de la table n'est pas chargée
+  assert.deepEqual(rowsInRect(null, news, () => undefined), { targets: [], complete: true });
+});
+
+test('rowsInRect : boucle bornée aux lignes atteintes (⌘A sur une très grosse table)', () => {
+  const rows = [row('10'), row('11')];
+  let calls = 0;
+  const rowAt = (i) => { calls++; return rows[i]; };
+  const { targets, complete } = rowsInRect({ top: 0, bottom: 4_999_999, left: 0, right: 0 }, [], rowAt, 2);
+  assert.equal(targets.length, 2);
+  assert.equal(complete, false);
+  assert.ok(calls <= 2, `rowAt appelé ${calls} fois`);
+  assert.equal(rowsInRect({ top: 0, bottom: 1, left: 0, right: 0 }, [], rowAt, 2).complete, true);
+});
+
+test('sameColumns : compare les noms des colonnes', () => {
+  const a = [{ name: 'id' }, { name: 'n' }];
+  assert.equal(sameColumns(a, [{ name: 'id', type_name: 'int' }, { name: 'n' }]), true);
+  assert.equal(sameColumns(a, [{ name: 'id' }]), false);
+  assert.equal(sameColumns(a, [{ name: 'id' }, { name: 'm' }]), false);
+  assert.equal(sameColumns(a, [{ name: 'n' }, { name: 'id' }]), false);
 });
 
 test('readOnlyReason', () => {
@@ -63,6 +83,7 @@ test('readOnlyReason', () => {
   assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 1, value: T('a') }), null);
   assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 1, value: undefined }), null); // nouvelle ligne
   assert.match(readOnlyReason({ kind: 'table', draft: null, col: 1 }), /chargement/i);
+  assert.equal(readOnlyReason({ kind: 'table', draft: null, col: 1, keyFailed: true }), 'Lecture seule : clé primaire indisponible');
 });
 
 test('draftDisplay : NULL, booléens lisibles, nombres alignés', () => {

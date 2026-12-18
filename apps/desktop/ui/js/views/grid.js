@@ -20,13 +20,13 @@ const TIP_MS = 2500;
 /**
  * Renvoie { el, show(), hide(), destroy(), refresh(), scrollToTop(), focus(), commitEditor() }.
  * - draft() → brouillon courant ou null (lecture seule tant qu'il n'existe pas) ; kind : 'table' | 'view' ;
- * - saving() → true pendant un enregistrement (brouillon verrouillé) ;
+ * - saving() → true pendant un enregistrement (brouillon verrouillé) ; keyFailed() → la clé primaire n'a pas pu être lue ;
  * - onError(err) affiche les erreurs de chargement ;
  * - onContextMenu(e, { row, col }) au clic droit sur une cellule (sélectionnée au préalable) ;
  * - onDelete() sur ⌫ / Suppr (grille focalisée) ; beforeSort() → Promise<boolean> (garde du brouillon).
  */
 export function createGrid({
-  model, selection, draft = () => null, saving = () => false, kind = 'table', onError,
+  model, selection, draft = () => null, saving = () => false, keyFailed = () => false, kind = 'table', onError,
   onContextMenu = () => {}, onDelete = () => {}, beforeSort = async () => true,
 }) {
   const header = h('div', { class: 'grid-header', role: 'row' });
@@ -124,13 +124,13 @@ export function createGrid({
     const disp = displayRow(i, d?.newRows ?? []);
     const column = model.columns[j];
     if (disp.kind === 'new') {
-      const reason = readOnlyReason({ kind, draft: d, col: j, value: undefined, saving: saving() });
+      const reason = readOnlyReason({ kind, draft: d, col: j, value: undefined, saving: saving(), keyFailed: keyFailed() });
       if (reason) return { reason };
       return { target: { kind: 'new', id: disp.id }, column, original: undefined, text: disp.texts.has(j) ? disp.texts.get(j) : null };
     }
     const values = model.rowAt(disp.index);
     if (!values) return null;
-    const reason = readOnlyReason({ kind, draft: d, col: j, value: values[j], saving: saving() });
+    const reason = readOnlyReason({ kind, draft: d, col: j, value: values[j], saving: saving(), keyFailed: keyFailed() });
     if (reason) return { reason };
     if (d.isDeleted(values)) return { reason: 'Ligne marquée pour suppression' };
     return { target: { kind: 'row', values, index: disp.index }, column, original: values[j], text: d.cell(values, j).text };
@@ -158,7 +158,7 @@ export function createGrid({
       placeholder: t.text === null ? (t.target.kind === 'new' ? 'DEFAULT' : 'NULL') : null,
     });
     input.value = initial;
-    editing = { ...t, col: j, initial, input, dirty: false };
+    editing = { ...t, col: j, initial, input, dirty: false, draft: draft() };
     input.addEventListener('input', () => { if (editing?.input === input) editing.dirty = true; });
     input.addEventListener('keydown', onEditorKey);
     input.addEventListener('blur', onEditorBlur);
@@ -213,6 +213,19 @@ export function createGrid({
     if (editing) commitEditor({ keepOnError: false });
   }
 
+  /**
+   * Éditeur fermé parce que sa ligne a disparu (données rechargées, nouvelle ligne retirée) : la saisie modifiée
+   * est écrite dans le brouillon si c'est encore possible, sinon un toast le dit (jamais de perte silencieuse).
+   */
+  function saveLost({ input, target, col, column, original, draft: d }) {
+    const res = normalizeInput(column, original, input.value);
+    const gone = target.kind === 'new' && !d.newRows.some((r) => r.id === target.id);
+    if (d !== draft() || saving() || gone) { toast('Saisie abandonnée : la ligne a été rechargée ou retirée.', 'orange'); return; }
+    if (!res.ok) { toast(`Saisie abandonnée : ${res.error}`, 'red'); return; }
+    if (target.kind === 'new') d.setNewCell(target.id, col, res.text);
+    else d.setCell(target.values, col, res.text); // le brouillon repère la ligne par sa clé primaire
+  }
+
   /** Recale l'éditeur sur sa cellule ; le ferme si sa ligne a disparu (nouvelle ligne retirée, données rechargées). */
   function positionEditor(news) {
     if (!editing) return;
@@ -224,7 +237,13 @@ export function createGrid({
       const current = model.rowAt(target.index);
       index = current && current !== target.values ? -1 : target.index + news.length;
     }
-    if (index < 0) { closeEditor(); return; }
+    if (index < 0) {
+      const lost = editing;
+      closeEditor();
+      // Hors du rendu en cours : écrire dans le brouillon relance un rendu.
+      if (editorChanged(lost.text, lost.initial, lost.input.value, lost.dirty)) queueMicrotask(() => saveLost(lost));
+      return;
+    }
     input.style.top = `${HEADER_H + index * ROW_H - lastOffset}px`;
     input.style.left = `${col * COL_W}px`;
   }

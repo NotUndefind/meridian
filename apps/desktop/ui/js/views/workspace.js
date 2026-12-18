@@ -19,7 +19,7 @@ import { extractSelection, selectionText, COPY_FORMATS } from '../selection-copy
 import { createDraft, normalizeInput, valueToText } from '../draft-model.js';
 import { formatCell } from '../format.js';
 import {
-  displayRow, tableRect, rowsInRect, readOnlyReason, draftDisplay, editorText, needsTextarea,
+  displayRow, tableRect, rowsInRect, sameColumns, readOnlyReason, draftDisplay, editorText, needsTextarea,
   shortcut, isTextField, saveDraft, guardDraft, savedText,
 } from '../editing.js';
 import { confirmDiscard } from './confirm-sheet.js';
@@ -88,7 +88,8 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       refreshInspector();
     });
     entry.grid = createGrid({
-      model, selection, kind: o.kind, draft: () => entry.draft, saving: () => entry.saving, onError: showError,
+      model, selection, kind: o.kind, draft: () => entry.draft, saving: () => entry.saving,
+      keyFailed: () => entry.keyFailed, onError: showError,
       onContextMenu: (e) => openCellMenu(entry, e),
       onDelete: () => deleteRows(entry),
       beforeSort: () => guard(entry),
@@ -102,7 +103,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       const readOnly = !entry.draft || entry.draft.readOnly || entry.saving;
       addButton.disabled = readOnly;
       addButton.title = readOnly
-        ? readOnlyReason({ kind: entry.kind, draft: entry.draft, col: 0, saving: entry.saving })
+        ? readOnlyReason({ kind: entry.kind, draft: entry.draft, col: 0, saving: entry.saving, keyFailed: entry.keyFailed })
         : 'Ajouter une ligne';
     }
     entry.syncToolbar = syncToolbar;
@@ -110,12 +111,22 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     syncToolbar();
 
     // Le brouillon a besoin des colonnes (première page) et de la clé primaire (appel séparé).
+    // Il est indexé par colonne : si la structure change (rechargement), il est recréé s'il est vide ;
+    // sinon il est gardé mais l'enregistrement est refusé (entry.staleColumns) jusqu'à ce qu'il soit jeté.
     function ensureDraft() {
-      if (entry.draft || !primaryKeyKnown || !model.columns.length) return;
+      if (!primaryKeyKnown || !model.columns.length) return;
+      if (entry.draft) {
+        if (sameColumns(entry.draftColumns, model.columns)) { entry.staleColumns = false; return; }
+        if (entry.draft.count > 0 || entry.saving) { entry.staleColumns = true; return; }
+      }
       const draft = createDraft({ columns: model.columns, primaryKey: entry.primaryKey });
       entry.draft = draft;
+      entry.draftColumns = model.columns;
+      entry.staleColumns = false;
       let newCount = 0;
       draft.onChange(() => {
+        if (entry.draft !== draft) return; // remplacé
+        if (entry.staleColumns && !draft.count) { selection.clear(); ensureDraft(); return; } // jeté : recréé
         // Les indices d'affichage des lignes de la table bougent : l'ancienne sélection n'a plus de sens.
         const n = draft.newRows.length;
         if (n !== newCount) { newCount = n; selection.clear(); }
@@ -144,7 +155,14 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
         entry.primaryKey = pk;
         primaryKeyKnown = true;
         ensureDraft();
-      }, showError);
+      }, (err) => {
+        if (entry.destroyed) return;
+        entry.keyFailed = true; // sinon « chargement de la clé primaire… » resterait affiché
+        syncToolbar();
+        entry.grid.refresh();
+        refreshInspector();
+        showError(err);
+      });
     }
     stage.append(entry.el);
     grids.set(tab.key, entry);
@@ -179,7 +197,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       },
     }));
     if (entry.draft && !entry.draft.readOnly) {
-      const rows = selectedRows(entry).filter((t) => t.kind === 'row');
+      const rows = selectedRows(entry).targets.filter((t) => t.kind === 'row');
       const restore = rows.length > 0 && rows.every((t) => entry.draft.isDeleted(t.values));
       items.push(
         { label: 'Mettre à NULL', onSelect: () => setNull(entry) },
@@ -191,13 +209,20 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
 
   // ---------- Édition ----------
 
-  const selectedRows = (entry) => rowsInRect(entry.selection.rect, entry.draft?.newRows ?? [], (i) => entry.model.rowAt(i));
+  /** Cibles de la sélection → { targets, complete } ; bornées aux lignes atteintes (⌘A sur une très grosse table). */
+  const selectedRows = (entry) => rowsInRect(
+    entry.selection.rect, entry.draft?.newRows ?? [], (i) => entry.model.rowAt(i), entry.model.reachedCount);
+
+  /** Sélection en partie hors des lignes chargées : l'action ne touche que celles-ci, on le dit. */
+  function warnSkipped(complete) {
+    if (!complete) toast('Sélection trop grande : seules les lignes chargées sont modifiées.', 'orange');
+  }
 
   /** Brouillon modifiable, sinon toast avec la raison et null. */
   function writableDraft(entry) {
     const { draft } = entry;
     if (draft && !draft.readOnly && !entry.saving) return draft;
-    toast(readOnlyReason({ kind: entry.kind, draft, col: 0, saving: entry.saving }), 'orange');
+    toast(readOnlyReason({ kind: entry.kind, draft, col: 0, saving: entry.saving, keyFailed: entry.keyFailed }), 'orange');
     return null;
   }
 
@@ -236,8 +261,9 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   function duplicateRows(entry) {
     const draft = writableDraft(entry);
     if (!draft) return;
-    const targets = selectedRows(entry);
+    const { targets, complete } = selectedRows(entry);
     if (!targets.length) return;
+    warnSkipped(complete);
     // addRow() insère en tête : en partant de la fin, les copies gardent l'ordre de la sélection.
     for (const t of [...targets].reverse()) {
       if (t.kind === 'new') draft.addRow(new Map(t.texts));
@@ -251,7 +277,8 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   function deleteRows(entry) {
     const draft = writableDraft(entry);
     if (!draft) return;
-    const targets = selectedRows(entry);
+    const { targets, complete } = selectedRows(entry);
+    warnSkipped(complete);
     const rows = targets.filter((t) => t.kind === 'row').map((t) => t.values);
     const restore = rows.length > 0 && rows.every((r) => draft.isDeleted(r));
     for (const r of rows) if (restore || !draft.isDeleted(r)) draft.toggleDelete(r);
@@ -263,7 +290,9 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     const rect = entry.selection.rect;
     if (!draft || !rect) return;
     const last = Math.min(rect.right, entry.model.columns.length - 1);
-    for (const t of selectedRows(entry)) {
+    const { targets, complete } = selectedRows(entry);
+    warnSkipped(complete);
+    for (const t of targets) {
       if (t.kind === 'row' && draft.isDeleted(t.values)) continue;
       for (let j = rect.left; j <= last; j++) {
         const value = t.kind === 'row' ? t.values[j] : undefined;
@@ -340,6 +369,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     if (!entry?.draft || entry.saving) return;
     if (!entry.grid.commitEditor() || !entry.inspector.commit()) return; // saisie en cours refusée
     if (!entry.draft.count) return;
+    if (entry.staleColumns) { toast('La structure de la table a changé : jetez les modifications.', 'red'); return; }
     setSaving(entry, true);
     let res;
     try {
@@ -357,7 +387,9 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   }
 
   async function closeTab(key) {
-    if (!(await guardDraft(grids.get(key)?.draft, confirmDiscard))) return;
+    const entry = grids.get(key);
+    if (entry?.saving) { toast('Enregistrement…', 'orange'); return; } // la réponse doit revenir à l'onglet
+    if (!(await guardDraft(entry?.draft, confirmDiscard))) return;
     tabs.close(key);
   }
 
@@ -413,6 +445,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   let closing = false;
   async function disconnect() {
     if (closing) return;
+    if ([...grids.values()].some((entry) => entry.saving)) { toast('Enregistrement…', 'orange'); return; }
     const pending = [...grids.values()].reduce((n, entry) => n + (entry.draft?.count ?? 0), 0);
     if (pending && !(await confirmDiscard(pending))) return;
     if (closing) return;

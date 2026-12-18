@@ -29,30 +29,40 @@ export function tableRect(rect, newCount) {
   return bottom < top ? null : { ...rect, top, bottom };
 }
 
+/** Mêmes colonnes (noms, dans l'ordre) : sinon le brouillon, indexé par colonne, ne correspond plus à la table. */
+export function sameColumns(a, b) {
+  return a.length === b.length && a.every((c, i) => c.name === b[i].name);
+}
+
 /**
- * Lignes couvertes par le rectangle : [{ kind: 'new', id, texts } | { kind: 'row', values }].
- * Les lignes de la table non chargées (rowAt → undefined) sont sautées.
+ * Lignes couvertes par le rectangle → { targets: [{ kind: 'new', id, texts } | { kind: 'row', values }], complete }.
+ * Les lignes de la table non chargées (rowAt → undefined) sont sautées et complete passe à false.
+ * loadedEnd (lignes de la table atteintes) borne la boucle : ⌘A sur des millions de lignes ne les parcourt pas.
  */
-export function rowsInRect(rect, newRows, rowAt) {
-  if (!rect) return [];
-  const out = [];
-  for (let i = rect.top; i <= rect.bottom; i++) {
+export function rowsInRect(rect, newRows, rowAt, loadedEnd = Infinity) {
+  if (!rect) return { targets: [], complete: true };
+  const targets = [];
+  const last = Math.min(rect.bottom, newRows.length + loadedEnd - 1);
+  let complete = last >= rect.bottom;
+  for (let i = rect.top; i <= last; i++) {
     const d = displayRow(i, newRows);
-    if (d.kind === 'new') { out.push(d); continue; }
+    if (d.kind === 'new') { targets.push(d); continue; }
     const values = rowAt(d.index);
-    if (values) out.push({ kind: 'row', values });
+    if (values) targets.push({ kind: 'row', values });
+    else complete = false;
   }
-  return out;
+  return { targets, complete };
 }
 
 /**
  * Pourquoi la cellule n'est pas éditable (null si elle l'est). value undefined = cellule d'une nouvelle ligne.
  * saving : un enregistrement est en cours, le brouillon est verrouillé jusqu'à la réponse.
+ * keyFailed : la lecture de la clé primaire a échoué (le brouillon ne sera jamais créé).
  */
-export function readOnlyReason({ kind, draft, col, value, saving = false }) {
+export function readOnlyReason({ kind, draft, col, value, saving = false, keyFailed = false }) {
   if (kind === 'view') return 'Lecture seule : vue';
   if (saving) return 'Enregistrement…';
-  if (!draft) return 'Lecture seule : chargement de la clé primaire…';
+  if (!draft) return keyFailed ? 'Lecture seule : clé primaire indisponible' : 'Lecture seule : chargement de la clé primaire…';
   if (draft.readOnly) return 'Lecture seule : table sans clé primaire';
   if (!draft.canEdit(col, value)) return 'Type non éditable';
   return null;
