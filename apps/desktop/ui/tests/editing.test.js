@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   changesLabel, statusText, savedText, discardText, displayRow, tableRect, rowsInRect,
-  readOnlyReason, draftDisplay, editorText, needsTextarea, shortcut, gridKey, isTextField, saveDraft, guardDraft,
+  readOnlyReason, draftDisplay, editorText, editorChanged, needsTextarea, shortcut, gridKey, isTextField, saveDraft, guardDraft,
 } from '../js/editing.js';
 import { createDraft } from '../js/draft-model.js';
 
@@ -174,4 +174,16 @@ test('readOnlyReason : brouillon verrouillé pendant l\'enregistrement', () => {
   assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 1, value: T('a'), saving: false }), null);
   // Une vue reste une vue.
   assert.equal(readOnlyReason({ kind: 'view', draft: d, col: 1, saving: true }), 'Lecture seule : vue');
+});
+
+test('editorChanged : une chaîne vide saisie dans une cellule NULL / DEFAULT est un changement', () => {
+  // cellule NULL / DEFAULT (source null) : vide sans frappe = inchangé, vide après frappe = ''
+  assert.equal(editorChanged(null, '', '', false), false);
+  assert.equal(editorChanged(null, '', '', true), true);
+  assert.equal(editorChanged(null, '', 'a', true), true);
+  // cellule avec valeur : seule la valeur compte
+  assert.equal(editorChanged('a', 'a', 'a', true), false);
+  assert.equal(editorChanged('a', 'a', '', true), true);
+  assert.equal(editorChanged('', '', '', true), false);
+  assert.equal(editorChanged('1', 'true', 'true', false), false);
 });

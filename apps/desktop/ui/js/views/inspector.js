@@ -2,6 +2,7 @@
 // Les champs éditables modifient le brouillon : Entrée ou perte du focus valide, Échap rétablit, « NULL » met à NULL.
 
 import { h, fill, button } from '../ui.js';
+import { editorChanged } from '../editing.js';
 
 /**
  * Renvoie { el, show(data | null), commit() }.
@@ -23,9 +24,12 @@ export function createInspector() {
   /** Valide le champ i s'il a changé. → true si rien à faire ou si le brouillon l'a accepté. */
   function commitField(i, { revertOnError }) {
     const input = inputs[i];
-    if (!input || !current || input.value === input.dataset.initial) return true;
+    if (!input || !current) return true;
+    // placeholder présent = NULL / DEFAULT : vidé après une frappe, le champ donne ''
+    const source = input.placeholder ? null : input.dataset.initial;
+    if (!editorChanged(source, input.dataset.initial, input.value, input.dataset.dirty === '1')) return true;
     const res = current.onEdit(i, input.value);
-    if (!res.ok && revertOnError) input.value = input.dataset.initial;
+    if (!res.ok && revertOnError) { input.value = input.dataset.initial; input.dataset.dirty = ''; }
     return res.ok;
   }
 
@@ -42,12 +46,13 @@ export function createInspector() {
       placeholder: f.placeholder || null, rows: f.multi ? 4 : null,
       dataset: { initial: f.value },
       onKeydown: (e) => {
-        if (e.key === 'Escape') { e.preventDefault(); input.value = input.dataset.initial; input.blur(); }
+        if (e.key === 'Escape') { e.preventDefault(); input.value = input.dataset.initial; input.dataset.dirty = ''; input.blur(); }
         if (e.key === 'Enter' && !e.metaKey && !e.altKey && !e.ctrlKey && !(e.shiftKey && f.multi)) {
           e.preventDefault();
           commitField(i, { revertOnError: false });
         }
       },
+      onInput: () => { input.dataset.dirty = '1'; },
       onBlur: () => { if (!rendering) commitField(i, { revertOnError: true }); },
     });
     input.value = f.value;

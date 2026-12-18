@@ -77,6 +77,15 @@ export function editorText(text, column, original) {
   return text;
 }
 
+/**
+ * Le champ d'édition a-t-il changé ? source = texte de départ (null = NULL / DEFAULT), initial = editorText(source),
+ * dirty = l'utilisateur a tapé dans le champ. Sur NULL / DEFAULT, un champ vide n'est un changement (→ '') qu'après une frappe.
+ */
+export function editorChanged(source, initial, value, dirty) {
+  if (value !== initial) return true;
+  return source === null && dirty;
+}
+
 /** Éditeur multiligne pour le JSON et le texte long ou multiligne. */
 export function needsTextarea(column, original, text) {
   if (isJson(column, original)) return true;

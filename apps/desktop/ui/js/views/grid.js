@@ -9,7 +9,7 @@ import { errorMessage } from '../api.js';
 import { formatCell } from '../format.js';
 import { scrollMetrics, rowAtScroll } from '../grid-model.js';
 import { normalizeInput } from '../draft-model.js';
-import { displayRow, readOnlyReason, draftDisplay, editorText, needsTextarea, gridKey } from '../editing.js';
+import { displayRow, readOnlyReason, draftDisplay, editorText, editorChanged, needsTextarea, gridKey } from '../editing.js';
 
 const ROW_H = 26;      // doit correspondre à --row-h dans app.css
 const OVERSCAN = 12;   // lignes rendues au-dessus et au-dessous de la zone visible
@@ -158,7 +158,8 @@ export function createGrid({
       placeholder: t.text === null ? (t.target.kind === 'new' ? 'DEFAULT' : 'NULL') : null,
     });
     input.value = initial;
-    editing = { ...t, col: j, initial, input };
+    editing = { ...t, col: j, initial, input, dirty: false };
+    input.addEventListener('input', () => { if (editing?.input === input) editing.dirty = true; });
     input.addEventListener('keydown', onEditorKey);
     input.addEventListener('blur', onEditorBlur);
     scroller.append(input);
@@ -179,8 +180,9 @@ export function createGrid({
   function commitEditor({ focusGrid = false, keepOnError = true } = {}) {
     if (!editing) return true;
     if (saving()) { closeEditor({ focusGrid }); return false; } // brouillon verrouillé : saisie abandonnée
-    const { input, initial, target, col, column, original } = editing;
-    if (input.value === initial) { closeEditor({ focusGrid }); return true; } // inchangé (NULL / DEFAULT laissés vides compris)
+    const { input, initial, target, col, column, original, text, dirty } = editing;
+    // inchangé : même texte, ou NULL / DEFAULT laissé vide sans frappe (vidé après frappe → '')
+    if (!editorChanged(text, initial, input.value, dirty)) { closeEditor({ focusGrid }); return true; }
     const res = normalizeInput(column, original, input.value);
     if (!res.ok) {
       toast(res.error, 'red');
