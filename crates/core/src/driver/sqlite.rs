@@ -374,7 +374,12 @@ impl Driver for SqliteDriver {
     }
 
     async fn close_channel(&self, channel_id: &str) {
-        self.lock_channels().remove(channel_id);
+        // Retiré avant d'interrompre : une instruction en cours s'arrête au lieu
+        // de garder son thread et ses verrous SQLite après la fermeture de l'onglet.
+        let channel = self.lock_channels().remove(channel_id);
+        if let Some(channel) = channel {
+            channel.interrupt.interrupt();
+        }
     }
 }
 

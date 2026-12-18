@@ -511,3 +511,20 @@ async fn run_error_is_query_error() {
         Err(CoreError::Query(_))
     ));
 }
+
+#[tokio::test]
+async fn close_channel_interrupts_a_running_statement() {
+    let (_d, drv) = fixture("CREATE TABLE t(x);");
+    let drv = std::sync::Arc::new(drv);
+    let slow =
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n";
+    let running = {
+        let d = drv.clone();
+        tokio::spawn(async move { d.run(&ch("q1"), slow, 1000).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let t0 = std::time::Instant::now();
+    drv.close_channel("q1").await;
+    assert_eq!(running.await.unwrap(), Err(CoreError::Cancelled));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+}
