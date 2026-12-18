@@ -54,6 +54,10 @@ export const api = {
   countRows: (sessionId, table, filters = []) => invoke('count_rows', { sessionId, table, filters }),
   primaryKey: (sessionId, table) => invoke('primary_key', { sessionId, table }),
   applyChanges: (sessionId, table, changes) => invoke('apply_changes', { sessionId, table, changes }),
+  splitSql: (engine, sql) => invoke('split_sql', { engine, sql }),
+  runStatement: (sessionId, channel, sql) => invoke('run_statement', { sessionId, channel, sql }),
+  cancelQuery: (sessionId, channelId) => invoke('cancel_query', { sessionId, channelId }),
+  closeQueryChannel: (sessionId, channelId) => invoke('close_query_channel', { sessionId, channelId }),
   pickSqliteFile,
   pickSshKey,
 };

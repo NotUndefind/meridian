@@ -1,7 +1,10 @@
 //! Commandes appelées par l'interface : simples délégations vers `AppState`.
 
-use meridian_core::model::{Change, Filter, Page, PageQuery, RowCount, SchemaObjects, TableRef};
-use meridian_core::store::{ConnectionConfig, Group};
+use meridian_core::model::{
+    Change, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount, SchemaObjects, TableRef,
+};
+use meridian_core::sql::StatementSpan;
+use meridian_core::store::{ConnectionConfig, Engine, Group};
 use meridian_core::url::ParsedUrl;
 use tauri::State;
 
@@ -139,4 +142,38 @@ pub async fn apply_changes(
     changes: Vec<Change>,
 ) -> Res<()> {
     state.apply_changes(&session_id, table, changes).await
+}
+
+#[tauri::command]
+pub fn split_sql(state: State<'_, AppState>, engine: Engine, sql: String) -> Vec<StatementSpan> {
+    state.split_sql(engine, &sql)
+}
+
+#[tauri::command]
+pub async fn run_statement(
+    state: State<'_, AppState>,
+    session_id: String,
+    channel: QueryChannel,
+    sql: String,
+) -> Res<QueryResult> {
+    state.run_statement(&session_id, channel, &sql).await
+}
+
+#[tauri::command]
+pub async fn cancel_query(
+    state: State<'_, AppState>,
+    session_id: String,
+    channel_id: String,
+) -> Res<()> {
+    state.cancel_query(&session_id, &channel_id).await
+}
+
+#[tauri::command]
+pub async fn close_query_channel(
+    state: State<'_, AppState>,
+    session_id: String,
+    channel_id: String,
+) -> Res<()> {
+    state.close_query_channel(&session_id, &channel_id).await;
+    Ok(())
 }

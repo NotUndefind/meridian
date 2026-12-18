@@ -6,9 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use meridian_core::driver::connect::Credentials;
 use meridian_core::error::CoreError;
-use meridian_core::model::{Change, Filter, Page, PageQuery, RowCount, SchemaObjects, TableRef};
+use meridian_core::model::{
+    Change, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount, SchemaObjects, TableRef,
+};
 use meridian_core::secrets::{db_password_key, ssh_secret_key, KeychainSecrets, SecretStore};
 use meridian_core::session::SessionManager;
+use meridian_core::sql::{split_statements, StatementSpan};
 use meridian_core::ssh::{trust_host_key, HostKeyFiles};
 use meridian_core::store::{ConnectionConfig, Engine, Group, SshAuth, Store, DEFAULT_SSH_PORT};
 use meridian_core::url::{self, ParsedUrl};
@@ -57,6 +60,9 @@ fn same_ssh_server(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
 
 /// Nombre maximal de lignes renvoyées par `get_page`, quoi que demande l'interface.
 pub const MAX_PAGE_LIMIT: u32 = 1000;
+
+/// Nombre maximal de lignes gardées par un résultat de requête SQL.
+pub const MAX_RESULT_ROWS: u32 = 1000;
 
 pub struct AppState {
     store: Mutex<Store>,
@@ -345,6 +351,45 @@ impl AppState {
     ) -> Result<Page, CommandError> {
         query.limit = query.limit.min(MAX_PAGE_LIMIT);
         Ok(self.sessions.driver(session_id).await?.page(&query).await?)
+    }
+
+    /// Découpe un script SQL en instructions (positions en unités UTF-16).
+    pub fn split_sql(&self, engine: Engine, sql: &str) -> Vec<StatementSpan> {
+        split_statements(engine, sql)
+    }
+
+    pub async fn run_statement(
+        &self,
+        session_id: &str,
+        channel: QueryChannel,
+        sql: &str,
+    ) -> Result<QueryResult, CommandError> {
+        Ok(self
+            .sessions
+            .driver(session_id)
+            .await?
+            .run(&channel, sql, MAX_RESULT_ROWS)
+            .await?)
+    }
+
+    pub async fn cancel_query(
+        &self,
+        session_id: &str,
+        channel_id: &str,
+    ) -> Result<(), CommandError> {
+        Ok(self
+            .sessions
+            .driver(session_id)
+            .await?
+            .cancel(channel_id)
+            .await?)
+    }
+
+    /// Ferme le canal ; sans effet si la session n'existe plus.
+    pub async fn close_query_channel(&self, session_id: &str, channel_id: &str) {
+        if let Ok(driver) = self.sessions.driver(session_id).await {
+            driver.close_channel(channel_id).await;
+        }
     }
 
     pub async fn count_rows(
@@ -646,6 +691,58 @@ mod tests {
     async fn sqlite_session(st: &AppState, path: PathBuf) -> String {
         let c = st.save_connection(sqlite_cfg(path), None, None).unwrap();
         st.connect(&c.id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_statement_caps_rows() {
+        let (st, _s, _d) = state_with_memory();
+        let (_f, path) = fixture_with_table("big", MAX_RESULT_ROWS as usize + 5);
+        let sid = sqlite_session(&st, path).await;
+        let ch = QueryChannel {
+            id: "t1".into(),
+            database: None,
+        };
+        let r = st
+            .run_statement(&sid, ch, "SELECT * FROM big")
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.rows.len(), r.total_rows),
+            (MAX_RESULT_ROWS as usize, MAX_RESULT_ROWS as u64 + 5)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_error_has_its_code() {
+        let err: CommandError = CoreError::Cancelled.into();
+        assert_eq!(
+            (err.code.as_str(), err.message.as_str()),
+            ("cancelled", "Requête annulée.")
+        );
+    }
+
+    #[test]
+    fn split_sql_uses_the_engine() {
+        let (st, _s, _d) = state_with_memory();
+        assert_eq!(
+            st.split_sql(Engine::MySql, "SELECT 1 # ;\n; SELECT 2")
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_session_is_not_found() {
+        let (st, _s, _d) = state_with_memory();
+        let ch = QueryChannel {
+            id: "c".into(),
+            database: None,
+        };
+        let e = st.run_statement("nope", ch, "SELECT 1").await.unwrap_err();
+        assert_eq!(e.code, "not_found");
+        let e = st.cancel_query("nope", "c").await.unwrap_err();
+        assert_eq!(e.code, "not_found");
+        st.close_query_channel("nope", "c").await;
     }
 
     #[tokio::test]
