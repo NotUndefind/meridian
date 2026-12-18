@@ -3,7 +3,7 @@ use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
     Assign, Change, ColumnKind, DbObject, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
-    RowCount, TableRef, Value,
+    QueryChannel, RowCount, TableRef, Value,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -386,4 +386,128 @@ async fn column_kinds_follow_affinity_and_between_filters() {
     assert_eq!(drv.count(&table("k"), &f).await.unwrap().rows, 2);
     let f = [flt("ok", FilterOp::Eq, "0")];
     assert_eq!(drv.count(&table("k"), &f).await.unwrap().rows, 1);
+}
+
+fn ch(id: &str) -> QueryChannel {
+    QueryChannel {
+        id: id.into(),
+        database: None,
+    }
+}
+
+#[tokio::test]
+async fn run_returns_typed_rows() {
+    let (_d, drv) = fixture(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, at DATETIME);
+         INSERT INTO t VALUES (1, 'a', '2026-01-02 03:04:05'), (2, NULL, NULL);",
+    );
+    let r = drv
+        .run(&ch("q1"), "SELECT id, name, at FROM t ORDER BY id", 1000)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "name", "at"]
+    );
+    assert!(r.columns.iter().all(|c| !c.editable));
+    assert_eq!(
+        r.rows[0],
+        vec![
+            Value::Int(1),
+            Value::Text("a".into()),
+            Value::Timestamp("2026-01-02 03:04:05".into())
+        ]
+    );
+    assert_eq!(r.rows[1][1], Value::Null);
+    assert_eq!((r.total_rows, r.affected), (2, None));
+}
+
+#[tokio::test]
+async fn result_is_capped_and_counted() {
+    let (_d, drv) = fixture("CREATE TABLE t(x);");
+    let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250000) SELECT i FROM n";
+    let r = drv.run(&ch("q1"), sql, 1000).await.unwrap();
+    assert_eq!((r.rows.len(), r.total_rows), (1000, 250_000));
+}
+
+#[tokio::test]
+async fn statement_without_rows_reports_affected() {
+    let (_d, drv) = fixture(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT); INSERT INTO t VALUES (1,0),(2,0),(3,5);",
+    );
+    let r = drv
+        .run(&ch("q1"), "UPDATE t SET n = 1 WHERE n = 0", 1000)
+        .await
+        .unwrap();
+    assert!(r.columns.is_empty());
+    assert_eq!(r.affected, Some(2));
+}
+
+#[tokio::test]
+async fn affected_is_not_stale() {
+    let (_d, drv) = fixture("CREATE TABLE t(n INT); INSERT INTO t VALUES (0),(0);");
+    drv.run(&ch("q1"), "UPDATE t SET n = 1", 1000)
+        .await
+        .unwrap();
+    let r = drv.run(&ch("q1"), "CREATE TABLE u(x)", 1000).await.unwrap();
+    assert_eq!(r.affected, Some(0));
+}
+
+#[tokio::test]
+async fn channel_keeps_transaction_state() {
+    let (_d, drv) = fixture("CREATE TABLE t(id INTEGER PRIMARY KEY);");
+    drv.run(&ch("q1"), "BEGIN", 1000).await.unwrap();
+    drv.run(&ch("q1"), "INSERT INTO t VALUES (1)", 1000)
+        .await
+        .unwrap();
+    assert_eq!(drv.page(&q("t", 0, 10)).await.unwrap().rows.len(), 0); // invisible à la navigation
+    let seen = drv
+        .run(&ch("q1"), "SELECT count(*) FROM t", 1000)
+        .await
+        .unwrap();
+    assert_eq!(seen.rows[0][0], Value::Int(1));
+    drv.run(&ch("q1"), "ROLLBACK", 1000).await.unwrap();
+    let after = drv
+        .run(&ch("q2"), "SELECT count(*) FROM t", 1000)
+        .await
+        .unwrap();
+    assert_eq!(after.rows[0][0], Value::Int(0));
+}
+
+#[tokio::test]
+async fn cancel_interrupts_and_channel_survives() {
+    let (_d, drv) = fixture("CREATE TABLE t(x);");
+    let drv = std::sync::Arc::new(drv);
+    let slow =
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n";
+    let running = {
+        let d = drv.clone();
+        tokio::spawn(async move { d.run(&ch("q1"), slow, 1000).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let t0 = std::time::Instant::now();
+    drv.cancel("q1").await.unwrap();
+    assert_eq!(running.await.unwrap(), Err(CoreError::Cancelled));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+    let r = drv.run(&ch("q1"), "SELECT 1", 1000).await.unwrap();
+    assert_eq!(r.rows[0][0], Value::Int(1));
+}
+
+#[tokio::test]
+async fn cancel_or_close_unknown_channel_is_harmless() {
+    let (_d, drv) = fixture("CREATE TABLE t(x);");
+    drv.cancel("nope").await.unwrap();
+    drv.close_channel("nope").await;
+}
+
+#[tokio::test]
+async fn run_error_is_query_error() {
+    let (_d, drv) = fixture("CREATE TABLE t(x);");
+    assert!(matches!(
+        drv.run(&ch("q1"), "SELEC 1", 1000).await,
+        Err(CoreError::Query(_))
+    ));
 }

@@ -101,6 +101,26 @@ pub struct Column {
     pub enum_values: Vec<String>,
 }
 
+/// Connexion dédiée à un onglet de requête.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryChannel {
+    pub id: String,
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryResult {
+    /// Vide si l'instruction ne renvoie pas de lignes. `editable` toujours faux.
+    pub columns: Vec<Column>,
+    /// Au plus `max_rows` lignes.
+    pub rows: Vec<Vec<Value>>,
+    /// Lignes renvoyées par le serveur, y compris celles non gardées.
+    pub total_rows: u64,
+    /// Lignes modifiées, pour une instruction sans colonnes ; `None` sinon.
+    pub affected: Option<u64>,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sort {
     pub column: String,

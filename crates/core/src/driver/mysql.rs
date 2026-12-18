@@ -17,8 +17,8 @@ pub use value::mysql_to_value;
 use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount,
-    SchemaObjects, TableRef, Value,
+    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, QueryChannel,
+    QueryResult, RowCount, SchemaObjects, TableRef, Value,
 };
 use crate::sql::{
     build_change, count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection,
@@ -394,6 +394,20 @@ impl Driver for MySqlDriver {
             }
         }
     }
+
+    async fn run(&self, _ch: &QueryChannel, _sql: &str, _max_rows: u32) -> Result<QueryResult> {
+        Err(CoreError::Unsupported(
+            "Exécution SQL pas encore disponible pour ce moteur.".into(),
+        ))
+    }
+
+    async fn cancel(&self, _channel_id: &str) -> Result<()> {
+        Err(CoreError::Unsupported(
+            "Exécution SQL pas encore disponible pour ce moteur.".into(),
+        ))
+    }
+
+    async fn close_channel(&self, _channel_id: &str) {}
 
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
         // Pris avant la connexion : un comptage en attente n'occupe pas le pool.

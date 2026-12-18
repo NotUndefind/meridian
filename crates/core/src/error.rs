@@ -25,6 +25,9 @@ pub enum CoreError {
     SshHostKeyChanged(String),
     #[error("{0}")]
     SshHostKeyRevoked(String),
+    /// Requête interrompue à la demande de l'utilisateur.
+    #[error("Requête annulée.")]
+    Cancelled,
 }
 
 impl CoreError {
@@ -40,6 +43,7 @@ impl CoreError {
             Self::SshUnknownHost(_) => "ssh_unknown_host",
             Self::SshHostKeyChanged(_) => "ssh_host_key_changed",
             Self::SshHostKeyRevoked(_) => "ssh_host_key_revoked",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -72,6 +76,12 @@ mod tests {
             fingerprint: "SHA256:abc".into(),
             public_key: "ssh-ed25519 AAAA".into(),
         }
+    }
+
+    #[test]
+    fn cancelled_code_and_message() {
+        assert_eq!(CoreError::Cancelled.code(), "cancelled");
+        assert_eq!(CoreError::Cancelled.to_string(), "Requête annulée.");
     }
 
     #[test]

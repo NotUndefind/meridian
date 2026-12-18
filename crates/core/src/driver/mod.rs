@@ -12,7 +12,9 @@ pub use connect::{connect, Connected, Credentials};
 use async_trait::async_trait;
 
 use crate::error::{CoreError, Result};
-use crate::model::{Change, Filter, Page, PageQuery, RowCount, SchemaObjects, TableRef};
+use crate::model::{
+    Change, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount, SchemaObjects, TableRef,
+};
 use crate::sql::Dialect;
 
 /// Accès à un moteur de base de données, indépendant du moteur.
@@ -28,6 +30,13 @@ pub trait Driver: Send + Sync {
     /// Applique `changes` dans l'ordre, en une transaction. Update/Delete doivent
     /// toucher exactement 1 ligne, sinon rollback et `CoreError::Query`.
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()>;
+    /// Exécute une seule instruction sur la connexion du canal (ouverte au premier appel).
+    async fn run(&self, ch: &QueryChannel, sql: &str, max_rows: u32) -> Result<QueryResult>;
+    /// Interrompt l'instruction en cours du canal ; sans effet s'il n'y en a pas.
+    /// N'attend jamais la fin de `run`.
+    async fn cancel(&self, channel_id: &str) -> Result<()>;
+    /// Ferme la connexion du canal ; sans effet si elle n'existe pas.
+    async fn close_channel(&self, channel_id: &str);
 }
 
 /// Message commun quand une ligne visée n'est pas trouvée.
