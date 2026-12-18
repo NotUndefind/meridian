@@ -4,7 +4,7 @@ import { api, errorMessage } from '../api.js';
 import { h, button, openSheet, toast } from '../ui.js';
 import { createGroupOnce } from '../connections-model.js';
 import { hostTrust } from './host-key-sheet.js';
-import { withHostTrust } from '../host-trust.js';
+import { withHostTrust, CANCELLED } from '../host-trust.js';
 import {
   DEFAULT_PORTS, DEFAULT_SSH_PORT, emptyForm, setSshAuth, formFromConnection, validateForm, connectionFromForm, formFromParsedUrl,
 } from '../connection-form.js';
@@ -74,8 +74,7 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
     sslInput.addEventListener('change', () => { form.ssl = sslInput.value; sync(); });
 
     // --- Tunnel SSH ---
-    const secretPlaceholder = editing ? 'Inchangé' : '';
-    const sshCheck = h('input', { type: 'checkbox', id: 'c-ssh' });
+        const sshCheck = h('input', { type: 'checkbox', id: 'c-ssh' });
     sshCheck.addEventListener('change', () => { form.ssh = sshCheck.checked; sync(); });
     const sshHostInput = text('sshHost', 'c-sshHost', { placeholder: 'bastion.exemple.com' });
     const sshPortInput = text('sshPort', 'c-sshPort', { inputMode: 'numeric', placeholder: String(DEFAULT_SSH_PORT) });
@@ -83,7 +82,7 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
     const secretInput = (id, label) => {
       const input = h('input', {
         class: 'field-input', id, type: 'password', autocomplete: 'new-password', spellcheck: false,
-        placeholder: secretPlaceholder, 'aria-label': label,
+        'aria-label': label,
       });
       input.addEventListener('input', () => { form.sshSecret = input.value; form.sshSecretTouched = true; });
       return input;
@@ -202,6 +201,10 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
       const secret = form.sshSecretTouched ? form.sshSecret : '';
       sshPasswordInput.value = secret;
       sshPassphraseInput.value = secret;
+      // « Inchangé » seulement si le secret enregistré sera conservé.
+      const kept = editing && form.sshAuthOriginal != null && !form.sshSecretTouched;
+      sshPasswordInput.placeholder = kept ? 'Inchangé' : '';
+      sshPassphraseInput.placeholder = kept ? 'Inchangé' : '';
       fileInput.value = form.file;
       fileInput.title = form.file;
     }
@@ -256,7 +259,7 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
           () => api.testConnection(payload.connection, payload.password, payload.sshSecret), hostTrust);
         toast('Connexion réussie', 'green');
       } catch (err) {
-        toast(errorMessage(err), 'red');
+        toast(errorMessage(err), err?.code === CANCELLED ? 'orange' : 'red');
       } finally {
         testBtn.textContent = 'Tester';
         setBusy(false);

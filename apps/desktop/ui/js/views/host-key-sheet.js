@@ -2,10 +2,11 @@
 
 import { api } from '../api.js';
 import { h, button, openSheet } from '../ui.js';
+import { formatHostPort } from '../format.js';
 
 /** info : { host, port, algorithm, fingerprint } → true si l'utilisateur fait confiance. */
 export async function confirmHostKey(info) {
-  const address = `${info.host}:${info.port}`;
+  const address = formatHostPort(info.host, info.port);
   const ok = await openSheet((close) => h('div', { class: 'sheet-body' },
     h('h2', { class: 'sheet-title' }, 'Hôte SSH inconnu'),
     h('p', { class: 'sheet-text sheet-text--tight' }, h('strong', null, address)),

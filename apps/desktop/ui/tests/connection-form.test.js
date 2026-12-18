@@ -163,6 +163,42 @@ test('changer de méthode SSH oublie le secret', () => {
   assert.deepEqual(setSshAuth(form, 'password'), form);
 });
 
+test('revenir à la méthode SSH d\'origine garde le secret enregistré', () => {
+  const form = formFromConnection({
+    id: '1', name: 'a', engine: 'postgres', host: 'h',
+    ssh: { host: 'b', port: 22, user: 'u', auth: { method: 'password' } },
+  });
+  const back = setSshAuth(setSshAuth(form, 'key'), 'password');
+  assert.equal(back.sshAuth, 'password');
+  assert.equal(back.sshSecret, '');
+  assert.equal(back.sshSecretTouched, false);
+  assert.equal(connectionFromForm(back).sshSecret, null);
+  // Ce qui a été tapé avant d'aller-retour est abandonné : le secret enregistré reste.
+  const typed = { ...form, sshSecret: 'nouveau', sshSecretTouched: true };
+  const round = setSshAuth(setSshAuth(typed, 'key'), 'password');
+  assert.equal(connectionFromForm(round).sshSecret, null);
+  // Ce qui est tapé après le retour est bien envoyé.
+  assert.equal(connectionFromForm({ ...back, sshSecret: 'x', sshSecretTouched: true }).sshSecret, 'x');
+  // Rester sur une autre méthode que l'originale efface toujours le secret.
+  assert.equal(connectionFromForm({ ...setSshAuth(form, 'key'), sshKeyPath: '/k' }).sshSecret, '');
+});
+
+test('sans SSH d\'origine, changer de méthode n\'est jamais « inchangé »', () => {
+  const form = formFromConnection({ id: '1', name: 'a', engine: 'postgres', host: 'h' });
+  const f = setSshAuth(setSshAuth({ ...form, ssh: true, sshHost: 'b', sshUser: 'u' }, 'key'), 'password');
+  assert.equal(f.sshSecretTouched, true);
+  assert.equal(emptyForm().sshAuthOriginal, null);
+});
+
+test('formFromParsedUrl garde la méthode SSH d\'origine', () => {
+  const form = formFromConnection({
+    id: '1', name: 'a', engine: 'postgres', host: 'h',
+    ssh: { host: 'b', port: 22, user: 'u', auth: { method: 'key', path: '/k' } },
+  });
+  const next = formFromParsedUrl(form, { connection: { engine: 'postgres', host: 'x' }, password: null });
+  assert.equal(next.sshAuthOriginal, 'key');
+});
+
 test('formFromConnection relit le tunnel SSH', () => {
   const f = formFromConnection({
     id: '1', name: 'a', engine: 'postgres', host: 'h',

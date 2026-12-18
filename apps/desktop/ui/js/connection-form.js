@@ -16,7 +16,7 @@ export function emptyForm(engine = 'postgres') {
     id: '', name: '', engine, host: '', port: '', user: '', database: '', file: '',
     group_id: null, color: null, ssl: 'off', password: '', passwordTouched: false,
     ssh: false, sshHost: '', sshPort: '', sshUser: '', sshAuth: 'password', sshKeyPath: '',
-    sshSecret: '', sshSecretTouched: false,
+    sshSecret: '', sshSecretTouched: false, sshAuthOriginal: null,
   };
 }
 
@@ -32,6 +32,8 @@ export function formFromConnection(cfg) {
     sshUser: ssh?.user ?? '', sshAuth: ssh?.auth?.method === 'key' ? 'key' : 'password',
     sshKeyPath: ssh?.auth?.method === 'key' ? (ssh.auth.path ?? '') : '',
     sshSecret: '', sshSecretTouched: false,
+    // Méthode SSH de la connexion chargée (null si elle n'avait pas de tunnel).
+    sshAuthOriginal: ssh ? (ssh.auth?.method === 'key' ? 'key' : 'password') : null,
   };
 }
 
@@ -70,10 +72,14 @@ function derivedName(form) {
 
 /**
  * Changer de méthode SSH oublie le secret stocké : un mot de passe ne doit jamais servir de
- * phrase secrète. Même méthode → formulaire inchangé.
+ * phrase secrète. Même méthode → formulaire inchangé. Revenir à la méthode d'origine de la
+ * connexion rend le secret enregistré (« inchangé ») et abandonne ce qui a été tapé entre-temps.
  */
 export function setSshAuth(form, method) {
   if (form.sshAuth === method) return form;
+  if (form.sshAuthOriginal === method) {
+    return { ...form, sshAuth: method, sshSecret: '', sshSecretTouched: false };
+  }
   return { ...form, sshAuth: method, sshSecret: '', sshSecretTouched: true };
 }
 
@@ -133,6 +139,7 @@ export function formFromParsedUrl(form, parsed) {
     ssh: form.ssh, sshHost: form.sshHost, sshPort: form.sshPort, sshUser: form.sshUser,
     sshAuth: form.sshAuth, sshKeyPath: form.sshKeyPath,
     sshSecret: form.sshSecret, sshSecretTouched: form.sshSecretTouched,
+    sshAuthOriginal: form.sshAuthOriginal,
     password: hasPassword ? parsed.password : '',
     passwordTouched: hasPassword || otherServer,
   };
