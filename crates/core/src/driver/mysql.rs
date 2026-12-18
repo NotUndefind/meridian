@@ -1,6 +1,8 @@
 mod value;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -52,7 +54,13 @@ pub struct MySqlDriver {
     /// Certificat vérifié : une erreur TLS suggère « SSL sans vérification ».
     verify_tls: bool,
     connect_timeout: Duration,
+    /// Valeurs des colonnes enum par table (base, nom), lues une fois dans
+    /// `information_schema` ; vidé à chaque `objects` (rafraîchissement de la barre latérale).
+    enum_cache: Mutex<HashMap<(Option<String>, String), EnumColumns>>,
 }
+
+/// Colonnes enum d'une table et leurs valeurs.
+type EnumColumns = Vec<(String, Vec<String>)>;
 
 impl MySqlDriver {
     pub async fn connect(
@@ -80,10 +88,41 @@ impl MySqlDriver {
             },
             verify_tls: cfg.ssl == SslMode::Verify,
             connect_timeout,
+            enum_cache: Mutex::default(),
         };
         // Valide les paramètres tout de suite ; le pool gère ensuite les reconnexions.
         drop(driver.conn().await?);
         Ok(driver)
+    }
+
+    /// Renseigne `enum_values` des colonnes `Enum` (cache par table). Échec non
+    /// bloquant et non mis en cache : le filtre retombe alors sur un champ texte.
+    async fn fill_enum_values(&self, conn: &mut Conn, t: &TableRef, columns: &mut [Column]) {
+        let key = (t.database.clone(), t.name.clone());
+        let cache = || {
+            self.enum_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let cached = cache().get(&key).cloned();
+        let found = match cached {
+            Some(found) => found,
+            None => match read_enum_columns(conn, t).await {
+                Some(found) => {
+                    cache().insert(key, found.clone());
+                    found
+                }
+                None => return,
+            },
+        };
+        for (name, values) in found {
+            if let Some(c) = columns
+                .iter_mut()
+                .find(|c| c.kind == ColumnKind::Enum && c.name == name)
+            {
+                c.enum_values = values;
+            }
+        }
     }
 
     /// Connexion du pool ; son ouverture est bornée par `connect_timeout`.
@@ -200,6 +239,10 @@ impl Driver for MySqlDriver {
     }
 
     async fn objects(&self, database: &str) -> Result<Vec<SchemaObjects>> {
+        self.enum_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let mut conn = self.conn().await?;
         let rows: Vec<(String, String)> = conn
             .exec(
@@ -251,7 +294,8 @@ impl Driver for MySqlDriver {
             })
             .collect();
         if columns.iter().any(|c| c.kind == ColumnKind::Enum) {
-            fill_enum_values(&mut conn, &q.table, &mut columns).await;
+            self.fill_enum_values(&mut conn, &q.table, &mut columns)
+                .await;
         }
         let projected: Vec<(String, Projection)> = columns
             .iter()
@@ -371,9 +415,8 @@ impl Driver for MySqlDriver {
     }
 }
 
-/// Renseigne `enum_values` des colonnes `Enum` d'après `information_schema`.
-/// Échec non bloquant : le filtre retombe alors sur un champ texte.
-async fn fill_enum_values(conn: &mut Conn, t: &TableRef, columns: &mut [Column]) {
+/// Colonnes enum de `t` d'après `information_schema` ; `None` si la lecture échoue.
+async fn read_enum_columns(conn: &mut Conn, t: &TableRef) -> Option<EnumColumns> {
     let found: Vec<(String, String)> = conn
         .exec(
             "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS \
@@ -382,15 +425,13 @@ async fn fill_enum_values(conn: &mut Conn, t: &TableRef, columns: &mut [Column])
             (t.database.as_deref(), t.name.as_str()),
         )
         .await
-        .unwrap_or_default();
-    for (name, column_type) in found {
-        if let Some(c) = columns
-            .iter_mut()
-            .find(|c| c.kind == ColumnKind::Enum && c.name == name)
-        {
-            c.enum_values = value::parse_enum_values(&column_type);
-        }
-    }
+        .ok()?;
+    Some(
+        found
+            .into_iter()
+            .map(|(name, ty)| (name, value::parse_enum_values(&ty)))
+            .collect(),
+    )
 }
 
 /// Cellule binaire à partir de sa taille (`OCTET_LENGTH`) et de son aperçu hexadécimal.

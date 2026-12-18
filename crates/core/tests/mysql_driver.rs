@@ -591,3 +591,42 @@ async fn mysql_column_kinds_enum_values_and_between() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn enum_values_cached_until_objects_refresh() {
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS edit_enum_cache; \
+             CREATE TABLE edit_enum_cache (id INT PRIMARY KEY, q ENUM('a','b'))",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let t = edit_table("edit_enum_cache");
+        let values = |p: meridian_core::model::Page| p.columns[1].enum_values.clone();
+        assert_eq!(
+            values(d.page(&by_id(t.clone(), 10)).await.unwrap()),
+            ["a", "b"],
+            "{server}"
+        );
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "ALTER TABLE edit_enum_cache MODIFY q ENUM('a','b','c')",
+        )
+        .await;
+        // Lu une seule fois par table : la page suivante garde les valeurs connues.
+        assert_eq!(
+            values(d.page(&by_id(t.clone(), 10)).await.unwrap()),
+            ["a", "b"],
+            "{server}"
+        );
+        // Rafraîchir les objets (barre latérale) vide le cache.
+        d.objects("meridian").await.unwrap();
+        assert_eq!(
+            values(d.page(&by_id(t, 10)).await.unwrap()),
+            ["a", "b", "c"],
+            "{server}"
+        );
+    }
+}
