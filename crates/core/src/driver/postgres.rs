@@ -498,7 +498,13 @@ impl Driver for PostgresDriver {
             .collect::<Result<Vec<_>>>()?;
         let _write = self.write_lock.lock().await;
         let client = self.client_for(t, Purpose::Write).await?;
-        client.batch_execute("BEGIN").await.map_err(query_err)?;
+        // Un appel précédent abandonné en cours (future lâchée) a pu laisser une transaction
+        // ouverte : on l'annule d'abord, sinon notre COMMIT validerait ses restes.
+        // (ROLLBACK hors transaction : simple avertissement du serveur.)
+        client
+            .batch_execute("ROLLBACK; BEGIN")
+            .await
+            .map_err(query_err)?;
         let outcome = run_changes(&client, changes, &built).await;
         let result = match outcome {
             Ok(()) => client.batch_execute("COMMIT").await.map_err(query_err),

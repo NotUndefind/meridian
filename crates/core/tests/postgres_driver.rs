@@ -512,6 +512,55 @@ async fn invalid_value_rolls_back_whole_batch() {
 
 #[tokio::test]
 #[ignore = "docker"]
+async fn cancelled_apply_leaves_nothing_for_the_next_commit() {
+    let _g = BACKENDS.read().await;
+    // Un déclencheur ralentit la mise à jour de k = 99 : l'appel est abandonné en pleine transaction.
+    common::pg_batch(
+        "DROP TABLE IF EXISTS edit_cancel; \
+         CREATE TABLE edit_cancel (id int PRIMARY KEY, k int); \
+         INSERT INTO edit_cancel VALUES (1, 1), (2, 2); \
+         CREATE OR REPLACE FUNCTION edit_cancel_slow() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.k = 99 THEN PERFORM pg_sleep(1); END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER edit_cancel_slow BEFORE UPDATE ON edit_cancel \
+         FOR EACH ROW EXECUTE FUNCTION edit_cancel_slow()",
+    )
+    .await;
+    let d = driver().await;
+    let t = table("public", "edit_cancel");
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(300),
+        d.apply(
+            &t,
+            &[
+                Change::Insert {
+                    values: vec![set("id", "3"), set("k", "3")],
+                },
+                Change::Update {
+                    key: key("id", Value::Int(1)),
+                    set: vec![set("k", "99")],
+                },
+            ],
+        ),
+    )
+    .await;
+    assert!(cancelled.is_err(), "l'appel doit être abandonné");
+    // Le lot suivant ne doit valider que ses propres changements.
+    d.apply(
+        &t,
+        &[Change::Update {
+            key: key("id", Value::Int(2)),
+            set: vec![set("k", "5")],
+        }],
+    )
+    .await
+    .unwrap();
+    let page = d.page(&by_id(t)).await.unwrap();
+    assert_eq!(column_of(&page, "id"), [Value::Int(1), Value::Int(2)]);
+    assert_eq!(column_of(&page, "k"), [Value::Int(1), Value::Int(5)]);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
 async fn pg_apply_rolls_back_when_row_is_gone() {
     let _g = BACKENDS.read().await;
     common::pg_batch(
