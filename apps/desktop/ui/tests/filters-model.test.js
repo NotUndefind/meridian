@@ -115,3 +115,41 @@ test('toQuery normalise les dates-heures et heures en YYYY-MM-DD HH:MM:SS / HH:M
     { column: 's', op: 'eq', value: '2026-01-02T03:04', to: '' },
   ]);
 });
+
+test('toQuery écarte les règles vides des colonnes typées, garde = vide pour le texte', () => {
+  const columns = [col('n', 'number'), col('d', 'date'), col('at', 'datetime'), col('t', 'time'), col('b', 'bool'),
+    col('e', 'enum', { enum_values: ['ok'] }), col('s', 'text'), col('u', 'uuid')];
+  assert.deepEqual(toQuery([
+    { column: 'n', op: 'eq', value: '  ', to: '' },
+    { column: 'n', op: 'in', value: '', to: '' },
+    { column: 'd', op: 'lt', value: '', to: '' },
+    { column: 'at', op: 'ge', value: '', to: '' },
+    { column: 't', op: 'eq', value: '', to: '' },
+    { column: 'b', op: 'eq', value: '', to: '' },
+    { column: 'e', op: 'ne', value: '', to: '' },
+    { column: 's', op: 'eq', value: '', to: '' },
+    { column: 'u', op: 'eq', value: '', to: '' },
+    { column: 'n', op: 'is_null', value: '', to: '' },
+  ], columns), [
+    { column: 's', op: 'eq', value: '', to: '' },
+    { column: 'u', op: 'eq', value: '', to: '' },
+    { column: 'n', op: 'is_null', value: '', to: '' },
+  ]);
+});
+
+test('toQuery : between à une seule borne devient ≥ ou ≤, sans borne il est écarté', () => {
+  const columns = [col('n', 'number'), col('at', 'datetime')];
+  assert.deepEqual(toQuery([
+    { column: 'n', op: 'between', value: '', to: ' ' },
+    { column: 'n', op: 'between', value: '3', to: '' },
+    { column: 'at', op: 'between', value: '', to: '2026-01-02T03:04' },
+  ], columns), [
+    { column: 'n', op: 'ge', value: '3', to: '' },
+    { column: 'at', op: 'le', value: '2026-01-02 03:04:00', to: '' },
+  ]);
+});
+
+test('toQuery : la règle par défaut sur une colonne nombre (id = vide) n’est pas envoyée', () => {
+  const columns = [col('id', 'number')];
+  assert.deepEqual(toQuery([blankRule(columns[0])], columns), []);
+});

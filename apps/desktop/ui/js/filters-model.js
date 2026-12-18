@@ -97,15 +97,32 @@ function normalize(kind, value) {
   return value;
 }
 
-/** Règles de l'éditeur → filtres envoyés au backend ({ column, op, value, to }), valeurs normalisées. */
+/** Types dont une valeur vide n'a pas de sens (erreur PG, aucune ligne ailleurs) : règle écartée. */
+const TYPED = new Set(['number', 'date', 'datetime', 'time', 'bool', 'enum']);
+
+/**
+ * Règles de l'éditeur → filtres envoyés au backend ({ column, op, value, to }), valeurs normalisées.
+ * Règles écartées : sans colonne, ou à valeur vide sur une colonne typée. `between` à une seule
+ * borne devient `ge` / `le`, sans borne il est écarté.
+ */
 export function toQuery(rules, columns = []) {
   const kinds = new Map(columns.map((c) => [c.name, c.kind]));
-  return rules
-    .filter((r) => r.column)
-    .map((r) => {
-      const kind = r.op === 'in' ? undefined : kinds.get(r.column);
-      const value = needsValue(r.op) ? normalize(kind, r.value ?? '') : '';
-      const to = BY_OP.get(r.op)?.needsTo ? normalize(kind, r.to ?? '') : '';
-      return { column: r.column, op: r.op, value, to };
-    });
+  return rules.flatMap((r) => {
+    if (!r.column) return [];
+    const kind = kinds.get(r.column);
+    const norm = (v) => normalize(r.op === 'in' ? undefined : kind, v ?? '');
+    if (BY_OP.get(r.op)?.needsTo) {
+      const [from, to] = [norm(r.value), norm(r.to)];
+      const hasFrom = from.trim() !== '';
+      const hasTo = to.trim() !== '';
+      if (hasFrom && hasTo) return [{ column: r.column, op: r.op, value: from, to }];
+      if (hasFrom) return [{ column: r.column, op: 'ge', value: from, to: '' }];
+      if (hasTo) return [{ column: r.column, op: 'le', value: to, to: '' }];
+      return [];
+    }
+    if (!needsValue(r.op)) return [{ column: r.column, op: r.op, value: '', to: '' }];
+    const value = norm(r.value);
+    if (TYPED.has(kind) && value.trim() === '') return [];
+    return [{ column: r.column, op: r.op, value, to: '' }];
+  });
 }
