@@ -144,9 +144,14 @@ pub async fn apply_changes(
     state.apply_changes(&session_id, table, changes).await
 }
 
+/// Async : exécutée hors du thread principal, un gros script ne fige pas l'interface.
 #[tauri::command]
-pub fn split_sql(state: State<'_, AppState>, engine: Engine, sql: String) -> Vec<StatementSpan> {
-    state.split_sql(engine, &sql)
+pub async fn split_sql(
+    state: State<'_, AppState>,
+    engine: Engine,
+    sql: String,
+) -> Res<Vec<StatementSpan>> {
+    Ok(state.split_sql(engine, &sql))
 }
 
 #[tauri::command]
