@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 
-pub use russh::keys::PublicKey;
 use russh::keys::HashAlg;
+pub use russh::keys::PublicKey;
 
 pub struct HostKeyFiles {
     pub user: Option<PathBuf>,
@@ -115,7 +115,8 @@ fn host_pattern_matches(patterns: &str, target: &str) -> bool {
 }
 
 fn matching_keys(content: &str, host: &str, port: u16) -> Vec<KnownEntry> {
-    let target = target(host, port);
+    // OpenSSH passe le nom en minuscules avant de le hacher.
+    let target = target(host, port).to_lowercase();
     let mut out = Vec::new();
     for (idx, raw) in content.lines().enumerate() {
         let mut tokens = raw.split_whitespace().peekable();
@@ -141,7 +142,11 @@ fn matching_keys(content: &str, host: &str, port: u16) -> Vec<KnownEntry> {
             continue;
         }
         if let Ok(key) = PublicKey::from_openssh(&format!("{algo} {b64}")) {
-            out.push(KnownEntry { line: idx + 1, revoked, key });
+            out.push(KnownEntry {
+                line: idx + 1,
+                revoked,
+                key,
+            });
         }
     }
     out
@@ -175,7 +180,10 @@ pub fn check_host_key(
         for entry in matching_keys(&content, host, port) {
             if entry.revoked {
                 if same_key(&entry.key, key) {
-                    return Ok(HostKeyStatus::Revoked { file: path.clone(), line: entry.line });
+                    return Ok(HostKeyStatus::Revoked {
+                        file: path.clone(),
+                        line: entry.line,
+                    });
                 }
             } else if entry.key.algorithm() == key.algorithm() {
                 if same_key(&entry.key, key) {
@@ -193,12 +201,16 @@ pub fn check_host_key(
     })
 }
 
-pub fn trust_host_key(
-    files: &HostKeyFiles,
-    host: &str,
-    port: u16,
-    public_key: &str,
-) -> Result<()> {
+pub fn trust_host_key(files: &HostKeyFiles, host: &str, port: u16, public_key: &str) -> Result<()> {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || ",*?!#|[]".contains(c))
+    {
+        return Err(CoreError::Invalid(format!(
+            "Nom d'hôte SSH invalide : {host}"
+        )));
+    }
     let key = PublicKey::from_openssh(public_key)
         .map_err(|_| CoreError::Invalid("Clé d'hôte SSH illisible".into()))?;
     if let HostKeyStatus::Revoked { .. } = check_host_key(files, host, port, &key)? {
@@ -206,9 +218,8 @@ pub fn trust_host_key(
             "Cette clé d'hôte SSH est révoquée : elle ne peut pas être approuvée.".into(),
         ));
     }
-    russh::keys::known_hosts::learn_known_hosts_path(host, port, &key, &files.app).map_err(|e| {
-        CoreError::Io(format!("Enregistrement de la clé d'hôte impossible : {e}"))
-    })
+    russh::keys::known_hosts::learn_known_hosts_path(host, port, &key, &files.app)
+        .map_err(|e| CoreError::Io(format!("Enregistrement de la clé d'hôte impossible : {e}")))
 }
 
 #[cfg(test)]
@@ -224,7 +235,11 @@ mod tests {
     const RSA_A: &str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQCoqcWaxQDe4ak7S4QfK/uH4pFQOVtJZt5tBdpdNonj9kwPWg6q1RK3MDRtBntm1kBA3tC7nBlC9UhK9emrIgSDciBLaERZxFiZYVf5+7R9hPkTTQLSdoxQZ/yxxBZGev77VPODLM6XNgBSLlz6i388ea6eFVEuRsKJU5cRWqgQKRas30n8GUt2twBhKCzRmcBtl3T1/M/WPYEpH4nugj3Fvy6ZVbKHx6Jjiawhjs+jVcIkDYuZiEgUtkiqY6y5AIkD2jVnjzgPv5WGY2+4irKzVZkw/T7pAMQF3JO+wL6lOGEqf3umY2SL4pmDTxKC4yN1rKRpiEZZyGubjd7YuWL5";
 
     fn key(b64: &str) -> PublicKey {
-        let alg = if b64.starts_with("AAAAC3") { "ssh-ed25519" } else { "ssh-rsa" };
+        let alg = if b64.starts_with("AAAAC3") {
+            "ssh-ed25519"
+        } else {
+            "ssh-rsa"
+        };
         PublicKey::from_openssh(&format!("{alg} {b64}")).unwrap()
     }
 
@@ -250,25 +265,56 @@ mod tests {
             user: Some(user_p.clone()),
             app: app_p.clone(),
         };
-        Env { _dir: dir, user: user_p, app: app_p, files }
+        Env {
+            _dir: dir,
+            user: user_p,
+            app: app_p,
+            files,
+        }
     }
 
     #[test]
     fn unknown_when_files_absent() {
         let e = env(None, None);
-        let files = HostKeyFiles { user: None, app: e.app.clone() };
-        assert_eq!(check_host_key(&files, "host", 22, &key(ED_A)).unwrap(), HostKeyStatus::Unknown);
-        assert_eq!(check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(), HostKeyStatus::Unknown);
+        let files = HostKeyFiles {
+            user: None,
+            app: e.app.clone(),
+        };
+        assert_eq!(
+            check_host_key(&files, "host", 22, &key(ED_A)).unwrap(),
+            HostKeyStatus::Unknown
+        );
+        assert_eq!(
+            check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
+            HostKeyStatus::Unknown
+        );
     }
 
     #[test]
     fn known_in_user_file_port_22_and_bracketed_port() {
-        let e = env(Some(&format!("host ssh-ed25519 {ED_A}\n[host]:2222 ssh-ed25519 {ED_B}\n")), None);
-        assert_eq!(check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(), HostKeyStatus::Known);
-        assert_eq!(check_host_key(&e.files, "host", 2222, &key(ED_B)).unwrap(), HostKeyStatus::Known);
+        let e = env(
+            Some(&format!(
+                "host ssh-ed25519 {ED_A}\n[host]:2222 ssh-ed25519 {ED_B}\n"
+            )),
+            None,
+        );
+        assert_eq!(
+            check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            check_host_key(&e.files, "host", 2222, &key(ED_B)).unwrap(),
+            HostKeyStatus::Known
+        );
         let e = env(Some(&format!("[host]:2222 ssh-ed25519 {ED_A}\n")), None);
-        assert_eq!(check_host_key(&e.files, "host", 2222, &key(ED_A)).unwrap(), HostKeyStatus::Known);
-        assert_eq!(check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(), HostKeyStatus::Unknown);
+        assert_eq!(
+            check_host_key(&e.files, "host", 2222, &key(ED_A)).unwrap(),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
+            HostKeyStatus::Unknown
+        );
     }
 
     #[test]
@@ -280,23 +326,60 @@ mod tests {
         let hash = b64.encode(mac.finalize().into_bytes());
         let line = format!("|1|{}|{} ssh-ed25519 {ED_A}\n", b64.encode(salt), hash);
         let e = env(Some(&line), None);
-        assert_eq!(check_host_key(&e.files, "host", 2222, &key(ED_A)).unwrap(), HostKeyStatus::Known);
-        assert_eq!(check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(), HostKeyStatus::Unknown);
+        assert_eq!(
+            check_host_key(&e.files, "host", 2222, &key(ED_A)).unwrap(),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
+            HostKeyStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn hashed_host_is_matched_case_insensitively() {
+        let salt = b"0123456789abcdefghij";
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(salt).unwrap();
+        mac.update(b"host");
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let hash = b64.encode(mac.finalize().into_bytes());
+        let line = format!("|1|{}|{} ssh-ed25519 {ED_A}\n", b64.encode(salt), hash);
+        let e = env(Some(&line), None);
+        assert_eq!(
+            check_host_key(&e.files, "HOST", 22, &key(ED_A)).unwrap(),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            check_host_key(&e.files, "HOST", 22, &key(ED_B)).unwrap(),
+            HostKeyStatus::Changed {
+                file: e.user.clone(),
+                line: 1
+            }
+        );
     }
 
     #[test]
     fn same_algorithm_different_key_is_changed() {
-        let e = env(None, Some(&format!("# commentaire\nhost ssh-ed25519 {ED_B}\n")));
+        let e = env(
+            None,
+            Some(&format!("# commentaire\nhost ssh-ed25519 {ED_B}\n")),
+        );
         assert_eq!(
             check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
-            HostKeyStatus::Changed { file: e.app.clone(), line: 2 }
+            HostKeyStatus::Changed {
+                file: e.app.clone(),
+                line: 2
+            }
         );
     }
 
     #[test]
     fn other_algorithm_is_unknown_not_changed() {
         let e = env(Some(&format!("host ssh-rsa {RSA_A}\n")), None);
-        assert_eq!(check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(), HostKeyStatus::Unknown);
+        assert_eq!(
+            check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
+            HostKeyStatus::Unknown
+        );
     }
 
     #[test]
@@ -307,7 +390,10 @@ mod tests {
         );
         assert_eq!(
             check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
-            HostKeyStatus::Changed { file: e.user.clone(), line: 1 }
+            HostKeyStatus::Changed {
+                file: e.user.clone(),
+                line: 1
+            }
         );
     }
 
@@ -317,7 +403,10 @@ mod tests {
             "@cert-authority * ssh-ed25519 {ED_B}\nhost\tssh-ed25519\t{ED_A}\nhost ssh-ed25519 pas-du-base64\nhost sk-ssh-ed25519@openssh.com AAAA\n\n"
         );
         let e = env(Some(&content), None);
-        assert_eq!(check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(), HostKeyStatus::Known);
+        assert_eq!(
+            check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
+            HostKeyStatus::Known
+        );
     }
 
     #[test]
@@ -328,7 +417,10 @@ mod tests {
         );
         assert_eq!(
             check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
-            HostKeyStatus::Revoked { file: e.user.clone(), line: 1 }
+            HostKeyStatus::Revoked {
+                file: e.user.clone(),
+                line: 1
+            }
         );
         let e = env(Some(&format!("@revoked * ssh-ed25519 {ED_A}\n")), None);
         assert!(matches!(
@@ -339,7 +431,10 @@ mod tests {
             Some(&format!("@revoked host ssh-ed25519 {ED_B}\n")),
             Some(&format!("host ssh-ed25519 {ED_A}\n")),
         );
-        assert_eq!(check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(), HostKeyStatus::Known);
+        assert_eq!(
+            check_host_key(&e.files, "host", 22, &key(ED_A)).unwrap(),
+            HostKeyStatus::Known
+        );
     }
 
     #[test]
@@ -362,19 +457,43 @@ mod tests {
         assert!(e.app.exists());
         let written = fs::read_to_string(&e.app).unwrap();
         assert!(written.contains("[host]:2222 ssh-ed25519"), "{written}");
-        assert_eq!(check_host_key(&e.files, "host", 2222, &k).unwrap(), HostKeyStatus::Known);
+        assert_eq!(
+            check_host_key(&e.files, "host", 2222, &k).unwrap(),
+            HostKeyStatus::Known
+        );
         assert_eq!(fs::read_to_string(&e.user).unwrap(), before);
     }
 
     #[test]
     fn trust_refuses_revoked_key() {
         let e = env(Some(&format!("@revoked host ssh-ed25519 {ED_A}\n")), None);
-        let err = trust_host_key(&e.files, "host", 22, &key(ED_A).to_openssh().unwrap()).unwrap_err();
+        let err =
+            trust_host_key(&e.files, "host", 22, &key(ED_A).to_openssh().unwrap()).unwrap_err();
         match err {
             CoreError::Invalid(m) => assert!(m.contains("révoquée"), "{m}"),
             other => panic!("{other:?}"),
         }
         assert!(!e.app.exists());
+    }
+
+    #[test]
+    fn trust_rejects_unsafe_host_names() {
+        let e = env(None, None);
+        let k = key(ED_A).to_openssh().unwrap();
+        for bad in [
+            "a,b", "a*", "a?", "!a", "#a", "|1|x", "a b", "a\tb", "[a]", "a]", "a\nb", "a\u{7f}b",
+            "",
+        ] {
+            match trust_host_key(&e.files, bad, 22, &k) {
+                Err(CoreError::Invalid(m)) => {
+                    assert!(m.starts_with("Nom d'hôte SSH invalide"), "{bad:?}: {m}")
+                }
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+        assert!(!e.app.exists());
+        trust_host_key(&e.files, "bastion.example.com", 22, &k).unwrap();
+        assert!(e.app.exists());
     }
 
     #[test]
