@@ -458,6 +458,45 @@ async fn mysql_apply_batch_and_rollback() {
 
 #[tokio::test]
 #[ignore = "docker"]
+async fn invalid_value_rolls_back_whole_batch() {
+    // Sans mode strict, MySQL réécrirait 'abc' en 0 et validerait le lot.
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS edit_bad; \
+             CREATE TABLE edit_bad (id INT PRIMARY KEY, k INT); \
+             INSERT INTO edit_bad VALUES (1, 1), (2, 2)",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let t = edit_table("edit_bad");
+        let err = d
+            .apply(
+                &t,
+                &[
+                    Change::Update {
+                        key: key_id(1),
+                        set: vec![set("k", "5")],
+                    },
+                    Change::Update {
+                        key: key_id(2),
+                        set: vec![set("k", "abc")],
+                    },
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Query(_)), "{server}: {err:?}");
+        assert_eq!(
+            column_values(&d, t, "k").await,
+            [Value::Int(1), Value::Int(2)],
+            "{server}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
 async fn mysql_insert_default_values() {
     for (server, cfg, pw) in servers() {
         common::mysql_batch(

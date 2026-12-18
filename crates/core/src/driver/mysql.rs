@@ -37,6 +37,10 @@ const _: () = assert!(
     "les comptages doivent laisser des connexions"
 );
 const SYSTEM_DATABASES: [&str; 4] = ["information_schema", "performance_schema", "mysql", "sys"];
+/// Mode strict pour la session seulement (jamais au niveau global) : une valeur invalide
+/// échoue et annule le lot au lieu d'être réécrite sans bruit (`'abc'` → 0 dans un INT).
+const STRICT_SQL_MODE: &str =
+    "SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'STRICT_ALL_TABLES')";
 
 /// Driver MySQL / MariaDB. Chaque appel prend sa propre connexion dans le pool :
 /// un `count` lent ne bloque pas l'affichage des pages (les comptages sont limités à `COUNT_SLOTS`).
@@ -120,7 +124,7 @@ fn pool_opts(
         .client_found_rows(true)
         .ssl_opts(ssl_opts(cfg.ssl, host, via.is_some()))
         // `setup` (et non `init`) : rejoué aussi après la réinitialisation d'une connexion rendue au pool.
-        .setup(vec!["SET NAMES utf8mb4"])
+        .setup(vec!["SET NAMES utf8mb4", STRICT_SQL_MODE])
         .tcp_keepalive(Some(KEEPALIVE_IDLE))
         .pool_opts(PoolOpts::default().with_constraints(constraints))
 }
@@ -455,6 +459,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "docker"]
+    async fn strict_sql_mode_survives_connection_reset() {
+        // Mode strict forcé par session (jamais au niveau global) : une valeur invalide
+        // doit échouer au lieu d'être réécrite (`'abc'` → 0). Rejoué après COM_RESET_CONNECTION.
+        for (cfg, pw) in docker_servers() {
+            let d = MySqlDriver::connect(&cfg, pw, None).await.unwrap();
+            let mut conn = d.conn().await.unwrap();
+            let q = "SELECT @@SESSION.sql_mode";
+            let mode: Option<String> = conn.query_first(q).await.unwrap();
+            assert!(
+                mode.as_deref().unwrap().contains("STRICT_ALL_TABLES"),
+                "{:?}: {mode:?}",
+                cfg.port
+            );
+            conn.query_drop("SET SESSION sql_mode = ''").await.unwrap();
+            conn.reset().await.unwrap();
+            let after: Option<String> = conn.query_first(q).await.unwrap();
+            assert!(
+                after.as_deref().unwrap().contains("STRICT_ALL_TABLES"),
+                "{:?}: {after:?}",
+                cfg.port
+            );
+        }
+    }
+
     #[test]
     fn pool_opts_replay_charset_after_reset_and_keep_alive() {
         let cfg = ConnectionConfig {
@@ -473,7 +503,10 @@ mod tests {
         };
         let opts = mysql_async::Opts::from(pool_opts(&cfg, None, None));
         // `setup` est rejoué après COM_RESET_CONNECTION, `init` non.
-        assert_eq!(opts.setup(), ["SET NAMES utf8mb4".to_string()]);
+        assert_eq!(
+            opts.setup(),
+            ["SET NAMES utf8mb4".to_string(), STRICT_SQL_MODE.to_string()]
+        );
         assert_eq!(opts.tcp_keepalive(), Some(KEEPALIVE_IDLE));
         assert_eq!(opts.pool_opts().constraints().max(), POOL_MAX);
     }
