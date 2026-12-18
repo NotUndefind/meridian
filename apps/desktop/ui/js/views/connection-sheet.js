@@ -66,7 +66,7 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
     passwordInput.addEventListener('input', () => { form.password = passwordInput.value; form.passwordTouched = true; });
     const databaseInput = text('database', 'c-database');
     const sslInput = h('input', { type: 'checkbox', id: 'c-ssl' });
-    sslInput.checked = form.ssl;
+    sslInput.checked = form.ssl !== 'off' && form.ssl !== false;
     sslInput.addEventListener('change', () => { form.ssl = sslInput.checked; });
     const fileInput = h('input', { class: 'field-input', id: 'c-file', type: 'text', readOnly: true, placeholder: 'Aucun fichier choisi', tabIndex: -1 });
 
@@ -130,7 +130,7 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
       userInput.value = form.user;
       passwordInput.value = form.passwordTouched ? form.password : '';
       databaseInput.value = form.database;
-      sslInput.checked = form.ssl;
+      sslInput.checked = form.ssl !== 'off' && form.ssl !== false;
       fileInput.value = form.file;
       fileInput.title = form.file;
     }
