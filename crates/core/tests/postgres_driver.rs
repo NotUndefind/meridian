@@ -720,7 +720,7 @@ async fn pg_bytea_in_result() {
             preview_hex: "0102ff".into()
         }
     );
-    // Aperçu limité aux 16 premiers octets ; `len` compte tout.
+    // Aperçu limité aux 32 premiers octets ; `len` compte tout.
     let r = d
         .run(&ch("q"), "SELECT decode(repeat('ab', 40), 'hex')", 1000)
         .await
@@ -729,7 +729,7 @@ async fn pg_bytea_in_result() {
         r.rows[0][0],
         Value::Bytes {
             len: 40,
-            preview_hex: "ab".repeat(16)
+            preview_hex: "ab".repeat(32)
         }
     );
 }
