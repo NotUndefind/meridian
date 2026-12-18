@@ -363,3 +363,19 @@ async fn closing_session_closes_tunnel() {
         "le port {addr} écoute encore"
     );
 }
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_cancel_through_ssh_tunnel() {
+    let dir = TempDir::new().unwrap();
+    let files = trusted_host_keys(dir.path()).await;
+    let ssh = ssh_config(SshAuth::Password);
+    let tunnel = open(&ssh, Some("meridian"), "postgres", 5432, &files)
+        .await
+        .expect("tunnel");
+    let (cfg, pw) = pg_config();
+    let d = PostgresDriver::connect(&cfg, pw, Some(tunnel.local_addr()))
+        .await
+        .expect("PostgreSQL via le tunnel");
+    pg_cancel_scenario(std::sync::Arc::new(d)).await;
+}
