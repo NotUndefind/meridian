@@ -1,6 +1,6 @@
 //! Commandes appelées par l'interface : simples délégations vers `AppState`.
 
-use meridian_core::model::{Page, PageQuery, RowCount, SchemaObjects, TableRef};
+use meridian_core::model::{Change, Filter, Page, PageQuery, RowCount, SchemaObjects, TableRef};
 use meridian_core::store::{ConnectionConfig, Group};
 use meridian_core::url::ParsedUrl;
 use tauri::State;
@@ -115,6 +115,28 @@ pub async fn count_rows(
     state: State<'_, AppState>,
     session_id: String,
     table: TableRef,
+    filters: Option<Vec<Filter>>,
 ) -> Res<RowCount> {
-    state.count_rows(&session_id, table).await
+    state
+        .count_rows(&session_id, table, filters.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+pub async fn primary_key(
+    state: State<'_, AppState>,
+    session_id: String,
+    table: TableRef,
+) -> Res<Vec<String>> {
+    state.primary_key(&session_id, table).await
+}
+
+#[tauri::command]
+pub async fn apply_changes(
+    state: State<'_, AppState>,
+    session_id: String,
+    table: TableRef,
+    changes: Vec<Change>,
+) -> Res<()> {
+    state.apply_changes(&session_id, table, changes).await
 }

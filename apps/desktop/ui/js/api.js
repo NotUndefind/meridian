@@ -51,7 +51,9 @@ export const api = {
   listDatabases: (sessionId) => invoke('list_databases', { sessionId }),
   listObjects: (sessionId, database) => invoke('list_objects', { sessionId, database }),
   getPage: (sessionId, query) => invoke('get_page', { sessionId, query }),
-  countRows: (sessionId, table) => invoke('count_rows', { sessionId, table }),
+  countRows: (sessionId, table, filters = []) => invoke('count_rows', { sessionId, table, filters }),
+  primaryKey: (sessionId, table) => invoke('primary_key', { sessionId, table }),
+  applyChanges: (sessionId, table, changes) => invoke('apply_changes', { sessionId, table, changes }),
   pickSqliteFile,
   pickSshKey,
 };

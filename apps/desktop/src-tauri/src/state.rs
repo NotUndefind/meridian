@@ -1,11 +1,12 @@
 //! État de l'application, testable sans Tauri.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use meridian_core::driver::connect::Credentials;
 use meridian_core::error::CoreError;
-use meridian_core::model::{Page, PageQuery, RowCount, SchemaObjects, TableRef};
+use meridian_core::model::{Change, Filter, Page, PageQuery, RowCount, SchemaObjects, TableRef};
 use meridian_core::secrets::{db_password_key, ssh_secret_key, KeychainSecrets, SecretStore};
 use meridian_core::session::SessionManager;
 use meridian_core::ssh::{trust_host_key, HostKeyFiles};
@@ -350,19 +351,66 @@ impl AppState {
         &self,
         session_id: &str,
         table: TableRef,
+        filters: Vec<Filter>,
     ) -> Result<RowCount, CommandError> {
         Ok(self
             .sessions
             .driver(session_id)
             .await?
-            .count(&table, &[])
+            .count(&table, &filters)
             .await?)
+    }
+
+    pub async fn primary_key(
+        &self,
+        session_id: &str,
+        table: TableRef,
+    ) -> Result<Vec<String>, CommandError> {
+        Ok(self
+            .sessions
+            .driver(session_id)
+            .await?
+            .primary_key(&table)
+            .await?)
+    }
+
+    /// Applique les modifications après avoir vérifié que la table a une clé primaire
+    /// et que chaque clé d'Update/Delete la nomme exactement.
+    pub async fn apply_changes(
+        &self,
+        session_id: &str,
+        table: TableRef,
+        changes: Vec<Change>,
+    ) -> Result<(), CommandError> {
+        let driver = self.sessions.driver(session_id).await?;
+        let pk = driver.primary_key(&table).await?;
+        if pk.is_empty() {
+            return Err(
+                CoreError::Unsupported("Table sans clé primaire : lecture seule.".into()).into(),
+            );
+        }
+        let pk_set: HashSet<&str> = pk.iter().map(String::as_str).collect();
+        for change in &changes {
+            let key = match change {
+                Change::Update { key, .. } | Change::Delete { key } => key,
+                Change::Insert { .. } => continue,
+            };
+            let key_set: HashSet<&str> = key.iter().map(|k| k.column.as_str()).collect();
+            if key_set != pk_set || key.len() != pk.len() {
+                return Err(CoreError::Invalid(
+                    "La clé ne correspond pas à la clé primaire de la table.".into(),
+                )
+                .into());
+            }
+        }
+        Ok(driver.apply(&table, &changes).await?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meridian_core::model::{Assign, FilterOp, KeyPart, Value};
     use meridian_core::secrets::{db_password_key, ssh_secret_key, MemorySecrets};
     use meridian_core::ssh::HostKeyInfo;
     use meridian_core::store::{Engine, SslMode};
@@ -475,7 +523,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(p.rows.len(), 5);
-        assert_eq!(st.count_rows(&sid, table("users")).await.unwrap().rows, 5);
+        assert_eq!(
+            st.count_rows(&sid, table("users"), vec![])
+                .await
+                .unwrap()
+                .rows,
+            5
+        );
         assert_eq!(
             st.list_databases(&sid).await.unwrap(),
             vec!["main".to_string()]
@@ -587,6 +641,124 @@ mod tests {
         let conns = st.list_connections();
         assert_eq!(conns.len(), 1);
         assert_eq!(conns[0].group_id.as_deref(), Some(g.id.as_str()));
+    }
+
+    async fn sqlite_session(st: &AppState, path: PathBuf) -> String {
+        let c = st.save_connection(sqlite_cfg(path), None, None).unwrap();
+        st.connect(&c.id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn count_rows_applies_filters() {
+        let d = tempdir();
+        let st = mem_state(d.path());
+        let (_fixture, path) = fixture_with_table("t", 10);
+        let sid = sqlite_session(&st, path).await;
+        let f = Filter {
+            column: "label".into(),
+            op: FilterOp::Eq,
+            value: "row3".into(),
+        };
+        assert_eq!(
+            st.count_rows(&sid, table("t"), vec![f]).await.unwrap().rows,
+            1
+        );
+        assert_eq!(
+            st.count_rows(&sid, table("t"), vec![]).await.unwrap().rows,
+            10
+        );
+    }
+
+    #[tokio::test]
+    async fn primary_key_returns_pk_columns() {
+        let d = tempdir();
+        let st = mem_state(d.path());
+        let (_fixture, path) = fixture_with_table("t", 1);
+        let sid = sqlite_session(&st, path).await;
+        assert_eq!(st.primary_key(&sid, table("t")).await.unwrap(), vec!["id"]);
+    }
+
+    fn id_key(id: i64) -> Vec<KeyPart> {
+        vec![KeyPart {
+            column: "id".into(),
+            value: Value::Int(id),
+        }]
+    }
+
+    #[tokio::test]
+    async fn apply_changes_updates_sqlite() {
+        let d = tempdir();
+        let st = mem_state(d.path());
+        let (_fixture, path) = fixture_with_table("t", 3);
+        let sid = sqlite_session(&st, path).await;
+        let change = Change::Update {
+            key: id_key(1),
+            set: vec![Assign {
+                column: "label".into(),
+                value: Some("x".into()),
+            }],
+        };
+        st.apply_changes(&sid, table("t"), vec![change])
+            .await
+            .unwrap();
+        let p = st.get_page(&sid, page_query("t", 0, 10)).await.unwrap();
+        assert!(
+            format!("{:?}", p.rows[0]).contains("\"x\""),
+            "{:?}",
+            p.rows[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_changes_refuses_table_without_key() {
+        let d = tempdir();
+        let st = mem_state(d.path());
+        let (_fixture, path) = fixture_with_table("t", 1);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("CREATE TABLE nokey (x)", [])
+            .unwrap();
+        let sid = sqlite_session(&st, path).await;
+        let change = Change::Insert {
+            values: vec![Assign {
+                column: "x".into(),
+                value: Some("1".into()),
+            }],
+        };
+        let e = st
+            .apply_changes(&sid, table("nokey"), vec![change])
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "unsupported");
+        assert_eq!(
+            st.count_rows(&sid, table("nokey"), vec![])
+                .await
+                .unwrap()
+                .rows,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_changes_refuses_key_not_matching_pk() {
+        let d = tempdir();
+        let st = mem_state(d.path());
+        let (_fixture, path) = fixture_with_table("t", 2);
+        let sid = sqlite_session(&st, path).await;
+        let bad_key = vec![KeyPart {
+            column: "label".into(),
+            value: Value::Text("row0".into()),
+        }];
+        let change = Change::Delete { key: bad_key };
+        let e = st
+            .apply_changes(&sid, table("t"), vec![change])
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "invalid");
+        assert_eq!(
+            st.count_rows(&sid, table("t"), vec![]).await.unwrap().rows,
+            2
+        );
     }
 
     #[tokio::test]
