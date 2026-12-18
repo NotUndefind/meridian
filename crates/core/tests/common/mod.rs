@@ -78,3 +78,18 @@ pub async fn trusted_host_keys(dir: &Path) -> HostKeyFiles {
     }
     files
 }
+
+/// Exécute `sql` (plusieurs instructions possibles) sur la base PostgreSQL de
+/// test, par une connexion directe hors pilote.
+pub async fn pg_batch(sql: &str) {
+    let (cfg, password) = pg_config();
+    let mut pg = tokio_postgres::Config::new();
+    pg.host(cfg.host.as_deref().unwrap_or("127.0.0.1"))
+        .port(cfg.port.unwrap_or(5432))
+        .user(cfg.user.as_deref().unwrap_or("meridian"))
+        .password(password.unwrap_or_default())
+        .dbname(cfg.database.as_deref().unwrap_or("meridian"));
+    let (client, conn) = pg.connect(tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    client.batch_execute(sql).await.unwrap();
+}

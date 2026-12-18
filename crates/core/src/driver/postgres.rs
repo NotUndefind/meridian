@@ -5,18 +5,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::BytesMut;
 use tokio::sync::Mutex;
-use tokio_postgres::types::{Kind, Type};
+use tokio_postgres::types::{to_sql_checked, Format, IsNull, Kind, ToSql, Type};
 use tokio_postgres::{Client, NoTls};
 
-use super::{Driver, SELF_SIGNED_HINT};
+use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
     Change, Column, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount, SchemaObjects,
     TableRef, Value,
 };
 use crate::sql::{
-    count_rows, qualified_table, select_page_projected, Dialect, Postgres, Projection,
+    build_change, count_rows, qualified_table, select_page_projected, Built, Dialect, Postgres,
+    Projection,
 };
 use crate::store::{ConnectionConfig, SslMode};
 
@@ -37,14 +39,62 @@ pub struct PostgresDriver {
     connect_timeout: Duration,
     initial_db: String,
     clients: Pool<Client>,
+    /// Tenu pendant tout `apply` : une seule transaction à la fois sur les clients `Write`.
+    write_lock: Mutex<()>,
 }
 
 /// Usage d'un client : `count` a le sien, pour qu'un `COUNT(*)` lent ne bloque
-/// pas l'affichage des pages.
+/// pas l'affichage des pages ; `apply` aussi, pour que les lectures en cours
+/// ne tombent pas dans sa transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Purpose {
     Browse,
     Count,
+    Write,
+}
+
+/// Paramètre envoyé au format texte : le serveur en déduit le type d'après
+/// le contexte (colonne comparée ou affectée).
+#[derive(Debug)]
+struct TextParam<'a>(Option<&'a str>);
+
+impl ToSql for TextParam<'_> {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match self.0 {
+            Some(s) => {
+                out.extend_from_slice(s.as_bytes());
+                Ok(IsNull::No)
+            }
+            None => Ok(IsNull::Yes),
+        }
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _ty: &Type) -> Format {
+        Format::Text
+    }
+
+    to_sql_checked!();
+}
+
+/// Paramètres de `built`, au format attendu par `tokio_postgres`.
+fn text_params(built: &Built) -> Vec<TextParam<'_>> {
+    built
+        .params
+        .iter()
+        .map(|p| TextParam(p.as_deref()))
+        .collect()
+}
+
+fn as_sql<'a>(params: &'a [TextParam<'_>]) -> Vec<&'a (dyn ToSql + Sync)> {
+    params.iter().map(|p| p as &(dyn ToSql + Sync)).collect()
 }
 
 impl PostgresDriver {
@@ -80,6 +130,7 @@ impl PostgresDriver {
             connect_timeout,
             initial_db: initial_db.clone(),
             clients: Pool::default(),
+            write_lock: Mutex::new(()),
         };
         driver.client(&initial_db, Purpose::Browse).await?;
         Ok(driver)
@@ -364,7 +415,7 @@ impl Driver for PostgresDriver {
             .map(|c| Column {
                 name: c.name().to_string(),
                 type_name: type_name(c.type_()),
-                editable: false,
+                editable: is_editable(c.type_()),
             })
             .collect();
         let projected: Vec<(String, Projection)> = columns
@@ -380,7 +431,11 @@ impl Driver for PostgresDriver {
             })
             .collect();
         let built = select_page_projected(&Postgres, q, &projected);
-        let rows = client.query(&built.sql, &[]).await.map_err(query_err)?;
+        let params = text_params(&built);
+        let rows = client
+            .query(&built.sql, &as_sql(&params))
+            .await
+            .map_err(query_err)?;
 
         let limit = q.limit as usize;
         let mut out = Vec::with_capacity(rows.len().min(limit + 1));
@@ -418,39 +473,66 @@ impl Driver for PostgresDriver {
         })
     }
 
-    async fn primary_key(&self, _t: &TableRef) -> Result<Vec<String>> {
-        Ok(vec![])
-    }
-
-    async fn apply(&self, _t: &TableRef, _changes: &[Change]) -> Result<()> {
-        Err(CoreError::Unsupported(
-            "Édition pas encore prise en charge".into(),
-        ))
-    }
-
-    async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
-        if !filters.is_empty() {
-            return Err(CoreError::Unsupported(
-                "Filtres pas encore pris en charge".into(),
-            ));
-        }
-        let client = self.client_for(t, Purpose::Count).await?;
-        let estimate: Option<f64> = client
-            .query_opt(
-                "SELECT reltuples::float8 FROM pg_class WHERE oid = to_regclass($1)",
+    async fn primary_key(&self, t: &TableRef) -> Result<Vec<String>> {
+        let client = self.client_for(t, Purpose::Browse).await?;
+        let rows = client
+            .query(
+                "SELECT a.attname FROM pg_index i \
+                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
+                 WHERE i.indrelid = to_regclass($1) AND i.indisprimary \
+                 ORDER BY array_position(i.indkey::int2[], a.attnum)",
                 &[&qualified_table(&Postgres, t)],
             )
             .await
-            .map_err(query_err)?
-            .map(|r| r.get(0));
-        if let Some(n) = estimate.filter(|n| *n >= ESTIMATE_THRESHOLD) {
-            return Ok(RowCount {
-                rows: n as u64,
-                estimated: true,
-            });
+            .map_err(query_err)?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
         }
+        let built = changes
+            .iter()
+            .map(|c| build_change(&Postgres, t, c))
+            .collect::<Result<Vec<_>>>()?;
+        let _write = self.write_lock.lock().await;
+        let client = self.client_for(t, Purpose::Write).await?;
+        client.batch_execute("BEGIN").await.map_err(query_err)?;
+        let outcome = run_changes(&client, changes, &built).await;
+        let result = match outcome {
+            Ok(()) => client.batch_execute("COMMIT").await.map_err(query_err),
+            Err(e) => Err(e),
+        };
+        if result.is_err() {
+            // Échec du ROLLBACK ignoré : l'erreur d'origine est plus utile.
+            let _ = client.batch_execute("ROLLBACK").await;
+        }
+        result
+    }
+
+    async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
+        let client = self.client_for(t, Purpose::Count).await?;
+        if filters.is_empty() {
+            let estimate: Option<f64> = client
+                .query_opt(
+                    "SELECT reltuples::float8 FROM pg_class WHERE oid = to_regclass($1)",
+                    &[&qualified_table(&Postgres, t)],
+                )
+                .await
+                .map_err(query_err)?
+                .map(|r| r.get(0));
+            if let Some(n) = estimate.filter(|n| *n >= ESTIMATE_THRESHOLD) {
+                return Ok(RowCount {
+                    rows: n as u64,
+                    estimated: true,
+                });
+            }
+        }
+        let built = count_rows(&Postgres, t, filters);
+        let params = text_params(&built);
         let n: i64 = client
-            .query_one(&count_rows(&Postgres, t, &[]).sql, &[])
+            .query_one(&built.sql, &as_sql(&params))
             .await
             .map_err(query_err)?
             .get(0);
@@ -459,6 +541,29 @@ impl Driver for PostgresDriver {
             estimated: false,
         })
     }
+}
+
+/// Exécute les modifications dans l'ordre ; Update/Delete doivent toucher
+/// exactement une ligne.
+async fn run_changes(client: &Client, changes: &[Change], built: &[Built]) -> Result<()> {
+    for (i, (c, b)) in changes.iter().zip(built).enumerate() {
+        let params = text_params(b);
+        let n = client
+            .execute(&b.sql, &as_sql(&params))
+            .await
+            .map_err(query_err)?;
+        if !matches!(c, Change::Insert { .. }) && n != 1 {
+            return Err(row_gone_error(i));
+        }
+    }
+    Ok(())
+}
+
+/// Modifiable si le type de base n'est ni binaire ni un tableau et que
+/// [`scalar`] sait le lire.
+fn is_editable(ty: &Type) -> bool {
+    let base = base_type(ty);
+    *base != Type::BYTEA && !matches!(base.kind(), Kind::Array(_)) && is_scalar(base)
 }
 
 /// Type de base d'un domaine (récursivement).

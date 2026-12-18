@@ -28,6 +28,7 @@ russh = "0.66"
 hmac = "0.12"
 sha1 = "0.10"
 base64 = "0.22"
+bytes = "1"
 meridian-core = { path = "crates/core" }
 
 [profile.release]

@@ -6,7 +6,10 @@ use std::time::Duration;
 use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
-use meridian_core::model::{ObjectKind, PageQuery, RowCount, Sort, TableRef, Value};
+use meridian_core::model::{
+    Assign, Change, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, RowCount, Sort, TableRef,
+    Value,
+};
 use meridian_core::store::SslMode;
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -48,9 +51,11 @@ async fn objects_lists_user_schemas_only() {
     let objs = driver().await.objects("meridian").await.unwrap();
     let schemas: Vec<_> = objs.iter().map(|s| s.schema.clone().unwrap()).collect();
     assert_eq!(schemas, ["billing", "public"]);
+    // Les tables `edit_*` sont créées par les tests d'écriture.
     let public: Vec<_> = objs[1]
         .objects
         .iter()
+        .filter(|o| !o.name.starts_with("edit_"))
         .map(|o| (o.name.as_str(), o.kind))
         .collect();
     assert_eq!(
@@ -249,4 +254,293 @@ async fn via_connects_to_local_address() {
     );
     cfg.host = Some("db.invalid".into());
     PostgresDriver::connect(&cfg, pw, Some(via)).await.unwrap();
+}
+
+fn filter(column: &str, op: FilterOp, value: &str) -> Filter {
+    Filter {
+        column: column.into(),
+        op,
+        value: value.into(),
+    }
+}
+
+fn set(column: &str, value: &str) -> Assign {
+    Assign {
+        column: column.into(),
+        value: Some(value.into()),
+    }
+}
+
+fn key(column: &str, value: Value) -> Vec<KeyPart> {
+    vec![KeyPart {
+        column: column.into(),
+        value,
+    }]
+}
+
+/// Valeurs de la colonne `name` d'une page.
+fn column_of(page: &meridian_core::model::Page, name: &str) -> Vec<Value> {
+    let i = page.columns.iter().position(|c| c.name == name).unwrap();
+    page.rows.iter().map(|r| r[i].clone()).collect()
+}
+
+async fn filtered_ids(d: &PostgresDriver, filters: Vec<Filter>) -> Vec<Value> {
+    let mut q = by_id(table("public", "tricky"));
+    q.filters = filters;
+    column_of(&d.page(&q).await.unwrap(), "id")
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_filters_cast_on_server() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let one = vec![Value::Int(1)];
+    assert_eq!(
+        filtered_ids(&d, vec![filter("at", FilterOp::Ge, "2026-01-01")]).await,
+        one
+    );
+    assert_eq!(
+        filtered_ids(&d, vec![filter("m", FilterOp::Eq, "ok")]).await,
+        one
+    );
+    assert_eq!(
+        filtered_ids(&d, vec![filter("j", FilterOp::Contains, "🚀")]).await,
+        one
+    );
+    assert_eq!(
+        filtered_ids(&d, vec![filter("e", FilterOp::Eq, "a@b.fr")]).await,
+        one
+    );
+    assert_eq!(
+        d.count(
+            &table("public", "tricky"),
+            &[filter("id", FilterOp::Eq, "2")]
+        )
+        .await
+        .unwrap(),
+        RowCount {
+            rows: 1,
+            estimated: false
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_filtered_count_is_exact_on_big_table() {
+    let _g = BACKENDS.read().await;
+    assert_eq!(
+        driver()
+            .await
+            .count(&table("public", "big"), &[filter("id", FilterOp::Le, "10")])
+            .await
+            .unwrap(),
+        RowCount {
+            rows: 10,
+            estimated: false
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_primary_key_and_editable() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    assert_eq!(
+        d.primary_key(&table("public", "tricky")).await.unwrap(),
+        ["id"]
+    );
+    assert!(d
+        .primary_key(&table("public", "v_tricky"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(d
+        .primary_key(&table("billing", "invoices"))
+        .await
+        .unwrap()
+        .is_empty());
+    let page = d.page(&by_id(table("public", "tricky"))).await.unwrap();
+    let editable = |name: &str| {
+        page.columns
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .editable
+    };
+    for name in ["id", "j", "u", "big", "at", "m", "e", "f", "order"] {
+        assert!(editable(name), "{name} devrait être modifiable");
+    }
+    for name in ["tags", "nums", "b", "iv"] {
+        assert!(!editable(name), "{name} ne devrait pas être modifiable");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_primary_key_composite_in_index_order() {
+    let _g = BACKENDS.read().await;
+    common::pg_batch(
+        "DROP TABLE IF EXISTS edit_composite; \
+         CREATE TABLE edit_composite (a int, b int, c int, PRIMARY KEY (c, a))",
+    )
+    .await;
+    assert_eq!(
+        driver()
+            .await
+            .primary_key(&table("public", "edit_composite"))
+            .await
+            .unwrap(),
+        ["c", "a"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_apply_casts_text_values() {
+    let _g = BACKENDS.read().await;
+    common::pg_batch(
+        "DROP TABLE IF EXISTS edit_cast; \
+         CREATE TABLE edit_cast (id int8 PRIMARY KEY, j jsonb, u uuid, at timestamptz, \
+         flag bool, m mood DEFAULT 'ok')",
+    )
+    .await;
+    let d = driver().await;
+    let t = table("public", "edit_cast");
+    d.apply(
+        &t,
+        &[Change::Insert {
+            values: vec![
+                set("id", "1"),
+                set("j", "{\"a\":1}"),
+                set("u", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+                set("at", "2026-01-02 03:04:05+00"),
+                set("flag", "1"),
+            ],
+        }],
+    )
+    .await
+    .unwrap();
+    let page = d.page(&by_id(t)).await.unwrap();
+    assert_eq!(column_of(&page, "j"), [Value::Json(json!({"a":1}))]);
+    assert_eq!(column_of(&page, "flag"), [Value::Bool(true)]);
+    assert_eq!(column_of(&page, "m"), [Value::Text("ok".into())]);
+    assert_eq!(
+        column_of(&page, "u"),
+        [Value::Uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into())]
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn update_by_big_int_key() {
+    let _g = BACKENDS.read().await;
+    common::pg_batch(
+        "DROP TABLE IF EXISTS edit_big; \
+         CREATE TABLE edit_big (id int8 PRIMARY KEY, n text); \
+         INSERT INTO edit_big VALUES (9007199254740993, 'a'), (9007199254740992, 'b')",
+    )
+    .await;
+    let d = driver().await;
+    let t = table("public", "edit_big");
+    d.apply(
+        &t,
+        &[Change::Update {
+            key: key("id", Value::Int(9007199254740993)),
+            set: vec![set("n", "x")],
+        }],
+    )
+    .await
+    .unwrap();
+    let page = d.page(&by_id(t)).await.unwrap();
+    assert_eq!(
+        column_of(&page, "id"),
+        [Value::Int(9007199254740992), Value::Int(9007199254740993)]
+    );
+    assert_eq!(
+        column_of(&page, "n"),
+        [Value::Text("b".into()), Value::Text("x".into())]
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn invalid_value_rolls_back_whole_batch() {
+    let _g = BACKENDS.read().await;
+    common::pg_batch(
+        "DROP TABLE IF EXISTS edit_bad; \
+         CREATE TABLE edit_bad (id int PRIMARY KEY, k int); \
+         INSERT INTO edit_bad VALUES (1, 1), (2, 2)",
+    )
+    .await;
+    let d = driver().await;
+    let t = table("public", "edit_bad");
+    let err = d
+        .apply(
+            &t,
+            &[
+                Change::Update {
+                    key: key("id", Value::Int(1)),
+                    set: vec![set("k", "5")],
+                },
+                Change::Update {
+                    key: key("id", Value::Int(2)),
+                    set: vec![set("k", "abc")],
+                },
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Query(_)), "{err:?}");
+    let page = d.page(&by_id(t.clone())).await.unwrap();
+    assert_eq!(column_of(&page, "k"), [Value::Int(1), Value::Int(2)]);
+    // La connexion d'écriture reste utilisable après le rollback.
+    d.apply(
+        &t,
+        &[Change::Update {
+            key: key("id", Value::Int(1)),
+            set: vec![set("k", "7")],
+        }],
+    )
+    .await
+    .unwrap();
+    let page = d.page(&by_id(t)).await.unwrap();
+    assert_eq!(column_of(&page, "k"), [Value::Int(7), Value::Int(2)]);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_apply_rolls_back_when_row_is_gone() {
+    let _g = BACKENDS.read().await;
+    common::pg_batch(
+        "DROP TABLE IF EXISTS edit_gone; \
+         CREATE TABLE edit_gone (id int PRIMARY KEY, n text); \
+         INSERT INTO edit_gone VALUES (1, 'a')",
+    )
+    .await;
+    let d = driver().await;
+    let t = table("public", "edit_gone");
+    let err = d
+        .apply(
+            &t,
+            &[
+                Change::Update {
+                    key: key("id", Value::Int(1)),
+                    set: vec![set("n", "z")],
+                },
+                Change::Delete {
+                    key: key("id", Value::Int(99)),
+                },
+            ],
+        )
+        .await
+        .unwrap_err();
+    match err {
+        CoreError::Query(m) => assert!(m.contains("n'existe plus"), "{m}"),
+        e => panic!("erreur inattendue : {e:?}"),
+    }
+    let page = d.page(&by_id(t)).await.unwrap();
+    assert_eq!(column_of(&page, "n"), [Value::Text("a".into())]);
 }
