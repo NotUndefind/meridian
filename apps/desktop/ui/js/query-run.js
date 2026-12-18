@@ -93,3 +93,15 @@ export function resultTabs(entries) {
     .filter((e) => e.ok && e.result.columns.length > 0)
     .map((entry, i) => ({ label: `Résultat ${i + 1}`, entry }));
 }
+
+const CANCELLED = 'Requête annulée.';
+
+/** Lignes de « Messages » : [{ text, error }] ; « Requête annulée. » en dernier si l'exécution a été annulée. */
+export function panelMessages(entries, cancelled) {
+  const lines = entries.map((entry) => ({ text: messageLine(entry), error: !entry.ok }));
+  if (cancelled || entries.some((e) => !e.ok && e.error?.code === 'cancelled')) lines.push({ text: CANCELLED, error: false });
+  return lines;
+}
+
+/** Libellé de progression : done instructions terminées sur total. */
+export const progressText = (done, total) => `Exécution… ${Math.min(done + 1, total)} / ${total}`;

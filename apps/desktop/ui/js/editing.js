@@ -104,9 +104,9 @@ export function needsTextarea(column, original, text) {
 
 const onlyMeta = (e) => e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey;
 const noMods = (e) => !e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey;
-const SHORTCUTS = { s: 'save', z: 'undo', w: 'close', f: 'find' };
+const SHORTCUTS = { s: 'save', z: 'undo', w: 'close', f: 'find', t: 'newQuery' };
 
-/** Raccourci global de l'espace de travail : 'save' | 'undo' | 'close' | 'find' | null. */
+/** Raccourci global de l'espace de travail : 'save' | 'undo' | 'close' | 'find' | 'newQuery' | null. */
 export function shortcut(e) {
   return onlyMeta(e) ? SHORTCUTS[e.key.toLowerCase()] ?? null : null;
 }
@@ -152,6 +152,9 @@ export async function saveDraft(draft, { apply, reload }) {
   reload();
   return { ok: true, count };
 }
+
+/** Fermer un onglet de requête perd son texte : confirmation seulement s'il n'est pas vide. */
+export const queryCloseNeedsConfirm = (text) => text.trim() !== '';
 
 /** Avant une action qui perdrait le brouillon : confirm(count) → true pour jeter. → true si l'action peut continuer. */
 export async function guardDraft(draft, confirm) {

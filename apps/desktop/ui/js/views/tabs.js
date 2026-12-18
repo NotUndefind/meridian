@@ -1,14 +1,18 @@
-// Barre d'onglets : un onglet par table ouverte, croix pour fermer.
+// Barre d'onglets : un onglet par table ou requête ouverte, croix pour fermer, « + » pour une nouvelle requête.
 
 import { h, fill } from '../ui.js';
 import { icon } from '../icons.js';
 
-const KIND_ICON = { table: 'table', view: 'eye' };
+const KIND_ICON = { table: 'table', view: 'eye', query: 'terminal' };
 
-/** Renvoie { el, render(tabsModel) }. Callbacks : onActivate(key), onClose(key). */
-export function createTabBar({ onActivate, onClose }) {
+/** Renvoie { el, render(tabsModel) }. Callbacks : onActivate(key), onClose(key), onNewQuery(). */
+export function createTabBar({ onActivate, onClose, onNewQuery }) {
   const list = h('div', { class: 'tabs', role: 'tablist' });
-  const el = h('header', { class: 'tabbar', 'data-tauri-drag-region': true }, list);
+  const add = h('button', {
+    type: 'button', class: 'tab-new', title: 'Nouvelle requête (⌘T)', 'aria-label': 'Nouvelle requête',
+    onClick: () => onNewQuery(),
+  }, icon('plus', 14));
+  const el = h('header', { class: 'tabbar', 'data-tauri-drag-region': true }, list, add);
 
   const tab = (t, active) => h('div', {
     class: `tab${active ? ' is-active' : ''}`, role: 'tab', 'aria-selected': active ? 'true' : 'false', tabIndex: 0, title: t.title,

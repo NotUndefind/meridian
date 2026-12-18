@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { statementAt, statementsToRun, runStatements, messageLine, resultTabs } from '../js/query-run.js';
+import { statementAt, statementsToRun, runStatements, messageLine, resultTabs, panelMessages, progressText } from '../js/query-run.js';
 
 const norm = (s) => s.replace(/[\u202f\u00a0]/g, ' ');
 const spans = [{ start: 0, end: 8, text: 'SELECT 1' }, { start: 10, end: 18, text: 'SELECT 2' }];
@@ -107,4 +107,26 @@ test('resultTabs numérote les résultats avec colonnes', () => {
   const tabs = resultTabs([sel(1), { index: 2, text: 'U', ok: true, result: ok }, sel(3)]);
   assert.deepEqual(tabs.map((t) => t.label), ['Résultat 1', 'Résultat 2']);
   assert.equal(tabs[1].entry.index, 3);
+});
+
+test('panelMessages : une ligne par instruction, erreurs marquées, « Requête annulée. » si annulé', () => {
+  const ok = { index: 1, text: 'UPDATE t SET a = 1', ok: true, result: { columns: [], rows: [], total_rows: 0, affected: 2, elapsed_ms: 3 } };
+  const bad = { index: 2, text: 'SELECT x', ok: false, error: { code: 'query', message: 'boum' } };
+  assert.deepEqual(panelMessages([ok, bad], false).map((m) => m.error), [false, true]);
+  assert.equal(panelMessages([ok, bad], false).length, 2);
+  const stopped = { index: 2, text: 'SELECT pg_sleep(30)', ok: false, error: { code: 'cancelled', message: 'Requête annulée.' } };
+  const lines = panelMessages([ok, stopped], true);
+  assert.equal(lines.length, 3);
+  assert.deepEqual(lines[2], { text: 'Requête annulée.', error: false });
+  // Annulation arrivée après la fin de l'instruction en cours : la ligne est quand même ajoutée.
+  assert.equal(panelMessages([ok], true).at(-1).text, 'Requête annulée.');
+  // Erreur « cancelled » sans drapeau (annulée par le serveur) : ligne ajoutée aussi.
+  assert.equal(panelMessages([stopped], false).at(-1).text, 'Requête annulée.');
+  assert.deepEqual(panelMessages([], false), []);
+});
+
+test('progressText : instruction en cours sur le total', () => {
+  assert.equal(progressText(0, 3), 'Exécution… 1 / 3');
+  assert.equal(progressText(2, 3), 'Exécution… 3 / 3');
+  assert.equal(progressText(3, 3), 'Exécution… 3 / 3');
 });

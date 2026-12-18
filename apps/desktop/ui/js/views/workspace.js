@@ -2,6 +2,7 @@
 // Chaque onglet : barre d'outils (+ Ligne, Filtrer, inspecteur), barre de filtres, grille et inspecteur de ligne,
 // brouillon d'édition (créé quand la clé primaire et les colonnes sont connues ; lecture seule jusque-là).
 // ⌘S envoie le brouillon, ⌘Z (hors champ de saisie) le jette ; tri, filtres, fermeture et déconnexion le protègent.
+// Onglets « Requête » (⌘T, « + ») : éditeur SQL et résultats, voir query-tab.js.
 
 import { api, errorMessage } from '../api.js';
 import { h, fill, toast, button } from '../ui.js';
@@ -20,9 +21,10 @@ import { createDraft, normalizeInput, valueToText } from '../draft-model.js';
 import { formatCell } from '../format.js';
 import {
   displayRow, tableRect, rowsInRect, sameColumns, readOnlyReason, draftDisplay, editorText, needsTextarea,
-  shortcut, isTextField, saveDraft, guardDraft, savedText,
+  shortcut, isTextField, saveDraft, guardDraft, savedText, queryCloseNeedsConfirm,
 } from '../editing.js';
-import { confirmDiscard } from './confirm-sheet.js';
+import { confirmDiscard, confirmCloseQuery } from './confirm-sheet.js';
+import { createQueryTab } from './query-tab.js';
 import { createStatusbar } from './statusbar.js';
 import { pickDatabase } from '../sidebar-model.js';
 import { createErrorGate } from '../error-gate.js';
@@ -34,11 +36,13 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   const errors = createErrorGate((err) => toast(errorMessage(err), 'red'));
   const showError = (err) => errors.report(err);
   const tabs = createTabs();
-  const grids = new Map(); // key → entrée d'onglet (voir gridFor)
+  const grids = new Map(); // key → entrée d'onglet (voir entryFor)
   const objects = new Map(); // key → objet de la sidebar
+  let currentDatabase = null; // base choisie dans la sidebar : celle des nouvelles requêtes
+  let queryCount = 0;
 
   const sidebar = createSidebar({ connection, onOpen: (o) => tabs.open({ key: o.key, title: o.name, kind: o.kind }), onDisconnect: disconnect, onSelectDatabase: (db) => loadObjects(db) });
-  const tabBar = createTabBar({ onActivate: (key) => tabs.activate(key), onClose: (key) => closeTab(key) });
+  const tabBar = createTabBar({ onActivate: (key) => tabs.activate(key), onClose: (key) => closeTab(key), onNewQuery: () => openQuery() });
   const activeEntry = () => (tabs.active ? grids.get(tabs.active.key) : undefined);
   const statusbar = createStatusbar({
     connection,
@@ -48,14 +52,32 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   const stage = h('div', { class: 'ws-stage' });
   const empty = h('div', { class: 'empty ws-empty' },
     h('p', { class: 'empty-title' }, 'Aucune table ouverte'),
-    h('p', { class: 'empty-sub' }, 'Choisis une table dans la barre latérale pour afficher ses lignes.'));
+    h('p', { class: 'empty-sub' }, 'Choisis une table dans la barre latérale, ou ouvre une requête (⌘T).'));
 
   fill(root, h('div', { class: 'workspace' },
     sidebar.el,
     h('section', { class: 'ws-main' }, tabBar.el, h('div', { class: 'ws-body' }, empty, stage), statusbar.el)));
 
-  function gridFor(tab) {
+  function openQuery() {
+    queryCount += 1;
+    tabs.open({ key: `query:${queryCount}`, title: `Requête ${queryCount}`, kind: 'query' });
+  }
+
+  /** Entrée de l'onglet (créée au premier affichage) : requête ou grille de table / vue. */
+  function entryFor(tab) {
     if (grids.has(tab.key)) return grids.get(tab.key);
+    if (tab.kind === 'query') {
+      const entry = createQueryTab({
+        sessionId, engine: connection.engine, channel: { id: tab.key, database: currentDatabase }, onError: showError,
+      });
+      stage.append(entry.el);
+      grids.set(tab.key, entry);
+      return entry;
+    }
+    return gridFor(tab);
+  }
+
+  function gridFor(tab) {
     const o = objects.get(tab.key);
     const table = { database: o.database, schema: o.schema, name: o.name };
     const model = createGridModel({
@@ -395,10 +417,13 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     else showError(res.error);
   }
 
+  // L'entrée fermée est détruite par sync() (une requête y est annulée et son canal fermé).
   async function closeTab(key) {
     const entry = grids.get(key);
     if (entry?.saving) { toast('Enregistrement…', 'orange'); return; } // la réponse doit revenir à l'onglet
-    if (!(await guardDraft(entry?.draft, confirmDiscard))) return;
+    if (entry?.kind === 'query') {
+      if (queryCloseNeedsConfirm(entry.text()) && !(await confirmCloseQuery())) return;
+    } else if (!(await guardDraft(entry?.draft, confirmDiscard))) return;
     tabs.close(key);
   }
 
@@ -410,6 +435,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   // ⌘C quand la grille de l'onglet actif a le focus (hors éditeur de cellule) : TSV.
   function onCopy(e) {
     const entry = tabs.active && grids.get(tabs.active.key);
+    if (entry?.kind === 'query') { entry.copy(e); return; }
     if (!entry || !entry.grid.el.contains(document.activeElement) || isTextField(document.activeElement)) return;
     e.preventDefault(); // même sans texte : la copie native de la grille n'a pas de sens
     const text = copyText(entry, 'tsv');
@@ -423,7 +449,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       if (!tabs.list.some((t) => t.key === key)) { entry.destroy(); grids.delete(key); }
     }
     for (const [key, entry] of grids) if (key !== active?.key) entry.hide();
-    const current = active && gridFor(active);
+    const current = active && entryFor(active);
     current?.show();
     empty.hidden = Boolean(active);
     statusbar.show(current?.model ?? null, current?.draft ?? null);
@@ -435,9 +461,18 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
 
   function onKeydown(e) {
     const action = shortcut(e);
-    if (!action || !tabs.active) return;
+    if (!action) return;
     if (e.target?.closest?.('dialog')) return; // feuille ouverte (ex. « Jeter les modifications ? »)
+    if (action === 'newQuery') { e.preventDefault(); openQuery(); return; }
+    if (!tabs.active) return;
     const entry = grids.get(tabs.active.key);
+    if (entry?.kind === 'query') {
+      // ⌘Z : CodeMirror gère son propre historique ; ⌘S, ⌘F : sans effet.
+      if (action === 'undo') return;
+      e.preventDefault();
+      if (action === 'close') closeTab(tabs.active.key);
+      return;
+    }
     if (action === 'undo') {
       if (isTextField(e.target)) return; // le champ annule sa propre frappe
       e.preventDefault();
@@ -459,6 +494,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     if (pending && !(await confirmDiscard(pending))) return;
     if (closing) return;
     closing = true;
+    destroyEntries(); // annule les requêtes en cours et ferme leurs canaux avant la session
     try {
       await api.disconnect(sessionId);
     } catch (err) {
@@ -472,15 +508,20 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     errors.close();
     document.removeEventListener('keydown', onKeydown);
     document.removeEventListener('copy', onCopy);
+    destroyEntries();
+    statusbar.destroy();
+  }
+
+  function destroyEntries() {
     for (const entry of grids.values()) entry.destroy();
     grids.clear();
-    statusbar.destroy();
   }
 
   // Les onglets ouverts restent : leurs clés contiennent la base, et `objects` conserve leurs entrées.
   let loadSeq = 0;
   async function loadObjects(database) {
     const seq = ++loadSeq;
+    currentDatabase = database;
     try {
       const schemas = await api.listObjects(sessionId, database);
       if (seq !== loadSeq) return; // un choix plus récent a pris le relais

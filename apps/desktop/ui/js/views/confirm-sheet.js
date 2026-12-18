@@ -1,4 +1,5 @@
-// Feuilles de confirmation (jamais de confirm() natif) : suppression d'une connexion, abandon du brouillon.
+// Feuilles de confirmation (jamais de confirm() natif) : suppression d'une connexion, abandon du brouillon,
+// fermeture d'une requête non vide.
 
 import { h, button, openSheet } from '../ui.js';
 import { discardText } from '../editing.js';
@@ -24,5 +25,17 @@ export async function confirmDiscard(count) {
       button('Annuler', { onClick: () => close(false), attrs: { autofocus: true } }),
       button('Jeter', { variant: 'danger', onClick: () => close(true) }))),
   { label: 'Jeter les modifications' });
+  return ok === true;
+}
+
+/** → true si l'utilisateur ferme l'onglet de requête (son texte est perdu). */
+export async function confirmCloseQuery() {
+  const ok = await openSheet((close) => h('div', { class: 'sheet-body' },
+    h('h2', { class: 'sheet-title' }, 'Fermer la requête ?'),
+    h('p', { class: 'sheet-text' }, 'Le texte sera perdu.'),
+    h('div', { class: 'sheet-actions' },
+      button('Annuler', { onClick: () => close(false), attrs: { autofocus: true } }),
+      button('Fermer', { variant: 'danger', onClick: () => close(true) }))),
+  { label: 'Fermer la requête' });
   return ok === true;
 }
