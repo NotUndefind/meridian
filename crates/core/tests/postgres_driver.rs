@@ -7,6 +7,7 @@ use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{ObjectKind, PageQuery, RowCount, Sort, TableRef, Value};
+use meridian_core::store::SslMode;
 use serde_json::json;
 use tokio::sync::RwLock;
 
@@ -16,7 +17,7 @@ static BACKENDS: RwLock<()> = RwLock::const_new(());
 
 async fn driver() -> PostgresDriver {
     let (cfg, password) = common::pg_config();
-    PostgresDriver::connect(&cfg, password).await.unwrap()
+    PostgresDriver::connect(&cfg, password, None).await.unwrap()
 }
 
 fn table(schema: &str, name: &str) -> TableRef {
@@ -204,9 +205,47 @@ async fn page_reconnects_after_backend_terminated() {
 async fn wrong_password_is_connection_error() {
     let _g = BACKENDS.read().await;
     let (cfg, _) = common::pg_config();
-    match PostgresDriver::connect(&cfg, Some("faux".into())).await {
+    match PostgresDriver::connect(&cfg, Some("faux".into()), None).await {
         Err(CoreError::Connection(m)) => assert!(!m.is_empty()),
         Err(e) => panic!("erreur inattendue : {e:?}"),
         Ok(_) => panic!("la connexion aurait dû échouer"),
     }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn verify_rejects_self_signed_with_hint() {
+    let _g = BACKENDS.read().await;
+    let (mut cfg, pw) = common::pg_config();
+    cfg.ssl = SslMode::Verify;
+    match PostgresDriver::connect(&cfg, pw, None).await {
+        Err(CoreError::Connection(m)) => assert!(m.contains("auto-signé"), "{m}"),
+        Err(e) => panic!("erreur inattendue : {e:?}"),
+        Ok(_) => panic!("la connexion aurait dû échouer"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn no_verify_accepts_self_signed() {
+    let _g = BACKENDS.read().await;
+    let (mut cfg, pw) = common::pg_config();
+    cfg.ssl = SslMode::NoVerify;
+    let d = PostgresDriver::connect(&cfg, pw, None).await.unwrap();
+    let mut q = by_id(table("public", "tricky"));
+    q.limit = 1;
+    assert_eq!(d.page(&q).await.unwrap().rows.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn via_connects_to_local_address() {
+    let _g = BACKENDS.read().await;
+    let (mut cfg, pw) = common::pg_config();
+    let via = std::net::SocketAddr::new(
+        cfg.host.as_deref().unwrap().parse().unwrap(),
+        cfg.port.unwrap(),
+    );
+    cfg.host = Some("db.invalid".into());
+    PostgresDriver::connect(&cfg, pw, Some(via)).await.unwrap();
 }

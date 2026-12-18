@@ -6,7 +6,7 @@ use meridian_core::driver::mysql::MySqlDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{ObjectKind, PageQuery, RowCount, Sort, TableRef, Value};
-use meridian_core::store::ConnectionConfig;
+use meridian_core::store::{ConnectionConfig, SslMode};
 use serde_json::json;
 
 type Server = (&'static str, ConnectionConfig, Option<String>);
@@ -18,7 +18,9 @@ fn servers() -> Vec<Server> {
 }
 
 async fn driver(cfg: &ConnectionConfig, password: &Option<String>) -> MySqlDriver {
-    MySqlDriver::connect(cfg, password.clone()).await.unwrap()
+    MySqlDriver::connect(cfg, password.clone(), None)
+        .await
+        .unwrap()
 }
 
 fn tricky() -> TableRef {
@@ -179,7 +181,7 @@ async fn page_reports_has_more_and_count() {
 #[ignore = "docker"]
 async fn wrong_password_is_connection_error() {
     for (server, cfg, _) in servers() {
-        match MySqlDriver::connect(&cfg, Some("faux".into())).await {
+        match MySqlDriver::connect(&cfg, Some("faux".into()), None).await {
             Err(CoreError::Connection(m)) => assert!(!m.is_empty(), "{server}"),
             Err(e) => panic!("{server} : erreur inattendue : {e:?}"),
             Ok(_) => panic!("{server} : la connexion aurait dû échouer"),
@@ -230,5 +232,44 @@ async fn slow_counts_leave_connections_for_pages() {
             assert_eq!(c.await.unwrap().unwrap().rows, 2, "{server}");
         }
         admin.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn verify_rejects_self_signed_with_hint() {
+    for (server, mut cfg, pw) in servers() {
+        cfg.ssl = SslMode::Verify;
+        match MySqlDriver::connect(&cfg, pw, None).await {
+            Err(CoreError::Connection(m)) => assert!(m.contains("auto-signé"), "{server} : {m}"),
+            Err(e) => panic!("{server} : erreur inattendue : {e:?}"),
+            Ok(_) => panic!("{server} : la connexion aurait dû échouer"),
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn no_verify_accepts_self_signed() {
+    for (server, mut cfg, pw) in servers() {
+        cfg.ssl = SslMode::NoVerify;
+        let d = MySqlDriver::connect(&cfg, pw, None).await.unwrap();
+        let page = d.page(&by_id(tricky(), 1)).await.unwrap();
+        assert_eq!(page.rows.len(), 1, "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn via_connects_to_local_address() {
+    for (server, mut cfg, pw) in servers() {
+        let via = std::net::SocketAddr::new(
+            cfg.host.as_deref().unwrap().parse().unwrap(),
+            cfg.port.unwrap(),
+        );
+        cfg.host = Some("db.invalid".into());
+        MySqlDriver::connect(&cfg, pw, Some(via))
+            .await
+            .unwrap_or_else(|e| panic!("{server} : {e:?}"));
     }
 }

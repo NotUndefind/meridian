@@ -49,8 +49,10 @@ pub async fn connect_with_timeout(
             });
             let open = async {
                 let driver: Arc<dyn Driver> = match cfg.engine {
-                    Engine::Postgres => Arc::new(PostgresDriver::connect(cfg, password).await?),
-                    _ => Arc::new(MySqlDriver::connect(cfg, password).await?),
+                    Engine::Postgres => {
+                        Arc::new(PostgresDriver::connect(cfg, password, None).await?)
+                    }
+                    _ => Arc::new(MySqlDriver::connect(cfg, password, None).await?),
                 };
                 Ok(driver)
             };

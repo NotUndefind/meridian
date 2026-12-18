@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::{Client, NoTls};
 
-use super::Driver;
+use super::{Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
     Column, DbObject, ObjectKind, Page, PageQuery, RowCount, SchemaObjects, TableRef, Value,
@@ -29,8 +30,8 @@ const ESTIMATE_THRESHOLD: f64 = 1_000_000.0;
 pub struct PostgresDriver {
     /// Paramètres de connexion, sans la base (choisie à chaque client).
     config: tokio_postgres::Config,
-    ssl: bool,
-    /// `hôte:port`, cité dans les erreurs de connexion.
+    ssl: SslMode,
+    /// `hôte:port` réel, cité dans les erreurs de connexion (suffixé « via SSH » avec `via`).
     address: String,
     connect_timeout: Duration,
     initial_db: String,
@@ -49,40 +50,32 @@ impl PostgresDriver {
     pub async fn connect(
         cfg: &ConnectionConfig,
         password: Option<String>,
+        via: Option<SocketAddr>,
     ) -> Result<PostgresDriver> {
-        Self::connect_with_timeout(cfg, password, CONNECT_TIMEOUT).await
+        Self::connect_with_timeout(cfg, password, via, CONNECT_TIMEOUT).await
     }
 
     async fn connect_with_timeout(
         cfg: &ConnectionConfig,
         password: Option<String>,
+        via: Option<SocketAddr>,
         connect_timeout: Duration,
     ) -> Result<PostgresDriver> {
         let host = cfg.host.as_deref().unwrap_or("localhost");
         let port = cfg.port.unwrap_or(DEFAULT_PORT);
-        let mut config = tokio_postgres::Config::new();
-        config
-            .host(host)
-            .port(port)
-            .application_name(APPLICATION_NAME)
-            .connect_timeout(connect_timeout)
-            .keepalives(true)
-            // Sondes TCP après 30 s d'inactivité (2 h par défaut) : une connexion morte ne bloque pas.
-            .keepalives_idle(KEEPALIVE_IDLE);
-        if let Some(user) = &cfg.user {
-            config.user(user);
-        }
-        if let Some(password) = password {
-            config.password(password);
-        }
+        let mut config = pg_config(cfg, password, via);
+        config.connect_timeout(connect_timeout);
         let initial_db = cfg
             .database
             .clone()
             .unwrap_or_else(|| DEFAULT_DATABASE.to_string());
         let driver = PostgresDriver {
             config,
-            ssl: cfg.ssl != SslMode::Off,
-            address: format!("{host}:{port}"),
+            ssl: cfg.ssl,
+            address: match via {
+                Some(_) => format!("{host}:{port} (via SSH)"),
+                None => format!("{host}:{port}"),
+            },
             connect_timeout,
             initial_db: initial_db.clone(),
             clients: Pool::default(),
@@ -122,14 +115,13 @@ impl PostgresDriver {
         let mut config = self.config.clone();
         config.dbname(db);
         let conn_err = |e| connection_err(&self.address, e);
-        let client = if self.ssl {
-            let tls = native_tls::TlsConnector::new()
-                .map_err(|e| CoreError::Connection(format!("TLS indisponible : {e}")))?;
+        let client = if self.ssl != SslMode::Off {
+            let tls = tls_connector(self.ssl)?;
             config.ssl_mode(tokio_postgres::config::SslMode::Require);
             let (client, conn) = config
                 .connect(postgres_native_tls::MakeTlsConnector::new(tls))
                 .await
-                .map_err(conn_err)?;
+                .map_err(|e| tls_connection_err(&self.address, self.ssl, e))?;
             tokio::spawn(conn);
             client
         } else {
@@ -142,6 +134,72 @@ impl PostgresDriver {
             .await
             .map_err(conn_err)?;
         Ok(client)
+    }
+}
+
+/// Configuration de connexion (sans base). Avec `via`, on se connecte à
+/// l'adresse locale du tunnel mais `host` reste le vrai hôte : tokio-postgres
+/// vérifie le certificat TLS contre lui.
+fn pg_config(
+    cfg: &ConnectionConfig,
+    password: Option<String>,
+    via: Option<SocketAddr>,
+) -> tokio_postgres::Config {
+    let host = cfg.host.as_deref().unwrap_or("localhost");
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(host)
+        .port(via.map_or(cfg.port.unwrap_or(DEFAULT_PORT), |v| v.port()))
+        .application_name(APPLICATION_NAME)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .keepalives(true)
+        // Sondes TCP après 30 s d'inactivité (2 h par défaut) : une connexion morte ne bloque pas.
+        .keepalives_idle(KEEPALIVE_IDLE);
+    if let Some(via) = via {
+        config.hostaddr(via.ip());
+    }
+    if let Some(user) = &cfg.user {
+        config.user(user);
+    }
+    if let Some(password) = password {
+        config.password(password);
+    }
+    config
+}
+
+/// Connecteur TLS : `Verify` contrôle certificat et nom d'hôte, `NoVerify` accepte tout.
+fn tls_connector(mode: SslMode) -> Result<native_tls::TlsConnector> {
+    let mut builder = native_tls::TlsConnector::builder();
+    if mode == SslMode::NoVerify {
+        builder
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true);
+    }
+    builder
+        .build()
+        .map_err(|e| CoreError::Connection(format!("TLS indisponible : {e}")))
+}
+
+/// Erreur TLS (source convertible en `native_tls::Error`) ?
+fn is_tls_error(e: &tokio_postgres::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = source {
+        if err.is::<native_tls::Error>() {
+            return true;
+        }
+        source = err.source();
+    }
+    false
+}
+
+/// Comme [`connection_err`] ; en mode `Verify`, une erreur TLS suggère « SSL sans vérification ».
+fn tls_connection_err(address: &str, mode: SslMode, e: tokio_postgres::Error) -> CoreError {
+    let hint = mode == SslMode::Verify && e.as_db_error().is_none() && is_tls_error(&e);
+    match connection_err(address, e) {
+        CoreError::Connection(m) if hint => {
+            CoreError::Connection(format!("{m} {SELF_SIGNED_HINT}"))
+        }
+        other => other,
     }
 }
 
@@ -695,15 +753,60 @@ mod tests {
             ssh: None,
         };
         let started = std::time::Instant::now();
-        let err = PostgresDriver::connect_with_timeout(&cfg, None, Duration::from_millis(200))
-            .await
-            .err()
-            .expect("la connexion doit expirer");
+        let err =
+            PostgresDriver::connect_with_timeout(&cfg, None, None, Duration::from_millis(200))
+                .await
+                .err()
+                .expect("la connexion doit expirer");
         assert!(started.elapsed() < Duration::from_secs(5));
         match err {
             CoreError::Connection(m) => assert!(m.contains(&format!("127.0.0.1:{port}")), "{m}"),
             e => panic!("erreur inattendue : {e:?}"),
         }
+    }
+
+    fn test_cfg() -> ConnectionConfig {
+        ConnectionConfig {
+            id: String::new(),
+            name: String::new(),
+            engine: crate::store::Engine::Postgres,
+            host: Some("db.example.com".into()),
+            port: Some(5432),
+            user: Some("u".into()),
+            database: Some("d".into()),
+            file: None,
+            group_id: None,
+            color: None,
+            ssl: SslMode::Off,
+            ssh: None,
+        }
+    }
+
+    #[test]
+    fn pg_config_via_keeps_real_host() {
+        let c = pg_config(&test_cfg(), None, Some("127.0.0.1:40000".parse().unwrap()));
+        assert_eq!(
+            c.get_hosts(),
+            &[tokio_postgres::config::Host::Tcp("db.example.com".into())]
+        );
+        assert_eq!(
+            c.get_hostaddrs(),
+            &["127.0.0.1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(c.get_ports(), &[40000]);
+    }
+
+    #[test]
+    fn pg_config_without_via_has_no_hostaddr() {
+        let c = pg_config(&test_cfg(), None, None);
+        assert!(c.get_hostaddrs().is_empty());
+        assert_eq!(c.get_ports(), &[5432]);
+    }
+
+    #[test]
+    fn tls_connector_builds_for_each_mode() {
+        assert!(tls_connector(SslMode::Verify).is_ok());
+        assert!(tls_connector(SslMode::NoVerify).is_ok());
     }
 
     #[test]
