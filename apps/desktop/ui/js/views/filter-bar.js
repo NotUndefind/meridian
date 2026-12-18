@@ -1,10 +1,17 @@
 // Barre de filtres d'un onglet : une ligne par règle (colonne · opérateur · valeur · + / −), « Appliquer » ou Entrée.
+// Opérateurs et champs de saisie dépendent du type de la colonne (filters-model.js).
 
 import { h, fill, button } from '../ui.js';
-import { OPERATORS, toQuery } from '../filters-model.js';
+import { operatorsFor, inputFor, blankRule, changeColumn, changeOp, toQuery } from '../filters-model.js';
 
-const DEFAULT_OP = 'contains';
-const needsValue = (op) => OPERATORS.find((o) => o.op === op)?.needsValue !== false;
+const INPUT_TYPES = {
+  text: { type: 'text' },
+  number: { type: 'number', step: 'any' },
+  date: { type: 'date' },
+  datetime: { type: 'datetime-local', step: '1' },
+  time: { type: 'time', step: '1' },
+};
+const BOOL_OPTIONS = [['1', 'vrai'], ['0', 'faux']];
 
 /** columns() → colonnes courantes de la grille ; onApply(filters) reçoit toQuery(règles). Renvoie { el, show(), hide(), toggle() }. */
 export function createFilterBar({ columns, onApply }) {
@@ -14,29 +21,50 @@ export function createFilterBar({ columns, onApply }) {
     list,
     h('div', { class: 'filter-actions' }, button('Appliquer', { variant: 'primary', size: 'sm', onClick: apply })));
 
-  const blank = () => ({ column: columns()[0]?.name ?? '', op: DEFAULT_OP, value: '' });
+  const columnNamed = (name) => columns().find((c) => c.name === name);
+  const blank = () => blankRule(columns()[0]);
 
-  function apply() { onApply(toQuery(rules)); }
+  function apply() { onApply(toQuery(rules, columns())); }
 
-  function select(options, value, onChange, label) {
-    return h('span', { class: 'select-wrap select-wrap--sm' },
+  function select(options, value, onChange, label, extraClass = '') {
+    return h('span', { class: `select-wrap select-wrap--sm${extraClass}` },
       h('select', { class: 'select', 'aria-label': label, onChange: (e) => onChange(e.target.value) },
         options.map(([v, text]) => h('option', { value: v, selected: v === value }, text))));
+  }
+
+  /** Champ de saisie de `rule[key]` ('value' ou 'to') selon `input` (voir inputFor). */
+  function valueField(rule, column, input, key, label) {
+    const set = (v) => { rule[key] = v; };
+    if (input === 'bool') return select(BOOL_OPTIONS, rule[key], set, label, ' filter-value-select');
+    if (input === 'enum') return select(column.enum_values.map((v) => [v, v]), rule[key], set, label, ' filter-value-select');
+    return h('input', {
+      class: 'field-input filter-value', ...INPUT_TYPES[input], value: rule[key],
+      placeholder: input === 'text' ? (rule.op === 'in' ? 'a, b, c' : 'Valeur') : null,
+      'aria-label': label, onInput: (e) => set(e.target.value),
+    });
   }
 
   function ruleRow(rule, i) {
     const names = columns().map((c) => c.name);
     // Colonne inconnue (règle créée avant le chargement des colonnes) : première colonne.
-    if (!names.includes(rule.column)) rule.column = names[0] ?? '';
-    const value = h('input', {
-      class: 'field-input filter-value', type: 'text', value: rule.value, placeholder: rule.op === 'in' ? 'a, b, c' : 'Valeur',
-      'aria-label': 'Valeur', hidden: !needsValue(rule.op),
-      onInput: (e) => { rule.value = e.target.value; },
-    });
+    if (!names.includes(rule.column)) rules[i] = rule = blank();
+    const column = columnNamed(rule.column);
+    // Opérateur inconnu pour ce type (colonnes rechargées) : premier opérateur du type.
+    if (!operatorsFor(column).some((o) => o.op === rule.op)) rules[i] = rule = changeColumn(rule, column, column);
+    const input = inputFor(column, rule.op);
+    const between = operatorsFor(column).find((o) => o.op === rule.op)?.needsTo;
     return h('div', { class: 'filter-rule' },
-      select(names.map((n) => [n, n]), rule.column, (v) => { rule.column = v; }, 'Colonne'),
-      select(OPERATORS.map((o) => [o.op, o.label]), rule.op, (v) => { rule.op = v; value.hidden = !needsValue(v); }, 'Opérateur'),
-      value,
+      select(names.map((n) => [n, n]), rule.column, (v) => {
+        rules[i] = changeColumn(rule, column, columnNamed(v));
+        render(i, 0);
+      }, 'Colonne'),
+      select(operatorsFor(column).map((o) => [o.op, o.label]), rule.op, (v) => {
+        rules[i] = changeOp(rule, column, v);
+        render(i, 1);
+      }, 'Opérateur'),
+      input && valueField(rule, column, input, 'value', between ? 'Borne basse' : 'Valeur'),
+      between && h('span', { class: 'filter-and' }, 'et'),
+      between && valueField(rule, column, input, 'to', 'Borne haute'),
       h('button', { type: 'button', class: 'filter-btn', 'aria-label': 'Ajouter une règle', onClick: () => { rules.splice(i + 1, 0, blank()); render(i + 1); } }, '+'),
       h('button', { type: 'button', class: 'filter-btn', 'aria-label': 'Retirer la règle', onClick: () => { remove(i); } }, '−'));
   }
@@ -47,11 +75,11 @@ export function createFilterBar({ columns, onApply }) {
     render(Math.min(i, rules.length - 1));
   }
 
-  /** Redessine les règles ; focusIndex : règle dont la colonne prend le focus. */
-  function render(focusIndex = null) {
+  /** Redessine les règles ; focusIndex : règle qui prend le focus, sur son `focusSelect`-ième menu (0 = colonne). */
+  function render(focusIndex = null, focusSelect = 0) {
     if (!rules.length) rules.push(blank());
     fill(list, rules.map(ruleRow));
-    if (focusIndex != null) list.children[focusIndex]?.querySelector('select')?.focus();
+    if (focusIndex != null) list.children[focusIndex]?.querySelectorAll('select')[focusSelect]?.focus();
   }
 
   el.addEventListener('keydown', (e) => {
