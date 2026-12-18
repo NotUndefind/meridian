@@ -9,7 +9,7 @@ use meridian_core::model::{Page, PageQuery, RowCount, SchemaObjects, TableRef};
 use meridian_core::secrets::{db_password_key, ssh_secret_key, KeychainSecrets, SecretStore};
 use meridian_core::session::SessionManager;
 use meridian_core::ssh::{trust_host_key, HostKeyFiles};
-use meridian_core::store::{ConnectionConfig, Engine, Group, SshAuth, Store};
+use meridian_core::store::{ConnectionConfig, Engine, Group, SshAuth, Store, DEFAULT_SSH_PORT};
 use meridian_core::url::{self, ParsedUrl};
 use serde::Serialize;
 
@@ -37,6 +37,18 @@ fn same_ssh_method(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
     match (&a.ssh, &b.ssh) {
         (Some(x), Some(y)) => {
             matches!(x.auth, SshAuth::Password) == matches!(y.auth, SshAuth::Password)
+        }
+        _ => false,
+    }
+}
+
+/// Vrai si les deux connexions visent le même serveur SSH (hôte, port effectif, utilisateur).
+fn same_ssh_server(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
+    match (&a.ssh, &b.ssh) {
+        (Some(x), Some(y)) => {
+            x.host == y.host
+                && x.user == y.user
+                && x.port.unwrap_or(DEFAULT_SSH_PORT) == y.port.unwrap_or(DEFAULT_SSH_PORT)
         }
         _ => false,
     }
@@ -206,7 +218,8 @@ impl AppState {
 
     /// Identifiants d'un test : une valeur saisie l'emporte ; sinon, pour une connexion
     /// connue, le secret enregistré. Le secret SSH n'est réutilisé que si la méthode
-    /// enregistrée est celle soumise (jamais un mot de passe comme phrase secrète, ni
+    /// enregistrée est celle soumise et que le serveur SSH (hôte, port, utilisateur) est
+    /// inchangé (jamais un mot de passe comme phrase secrète, ni
     /// l'inverse).
     fn credentials_for_test(
         &self,
@@ -228,7 +241,9 @@ impl AppState {
             (other, _) => other.filter(|p| !p.is_empty()),
         };
         let ssh_secret = match (ssh_secret, &stored) {
-            (None, Some(prev)) if same_ssh_method(c, prev) => self.stored_ssh_secret(c)?,
+            (None, Some(prev)) if same_ssh_method(c, prev) && same_ssh_server(c, prev) => {
+                self.stored_ssh_secret(c)?
+            }
             (None, _) => None,
             (other, _) => other.filter(|p| !p.is_empty()),
         };
@@ -958,6 +973,39 @@ mod tests {
                 .unwrap()
                 .ssh_secret,
             None
+        );
+    }
+
+    #[test]
+    fn test_credentials_never_send_secret_to_another_ssh_server() {
+        let (st, _s, _d) = state_with_memory();
+        let c = st
+            .save_connection(ssh_cfg(SshAuth::Password), None, Some("pw".into()))
+            .unwrap();
+        let reuse = |edit: &dyn Fn(&mut meridian_core::store::SshConfig)| {
+            let mut x = c.clone();
+            edit(x.ssh.as_mut().unwrap());
+            st.credentials_for_test(&x, None, None).unwrap().ssh_secret
+        };
+        assert_eq!(reuse(&|_| {}).as_deref(), Some("pw"));
+        assert_eq!(reuse(&|s| s.host = "evil".into()), None);
+        assert_eq!(reuse(&|s| s.port = Some(2223)), None);
+        assert_eq!(reuse(&|s| s.port = None), None);
+        assert_eq!(reuse(&|s| s.user = "root".into()), None);
+        // Un port implicite vaut 22.
+        let mut implicit = c.clone();
+        implicit.ssh.as_mut().unwrap().port = None;
+        let saved = st
+            .save_connection(implicit.clone(), None, Some("pw22".into()))
+            .unwrap();
+        let mut explicit = saved.clone();
+        explicit.ssh.as_mut().unwrap().port = Some(22);
+        assert_eq!(
+            st.credentials_for_test(&explicit, None, None)
+                .unwrap()
+                .ssh_secret
+                .as_deref(),
+            Some("pw22")
         );
     }
 
