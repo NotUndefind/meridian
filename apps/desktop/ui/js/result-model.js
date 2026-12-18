@@ -49,6 +49,7 @@ export function compareValues(a, b) {
 /**
  * result : QueryResult → modèle compatible createGrid (même interface que createGridModel).
  * fetchPage est servi depuis result.rows (tri local selon `sort`), fetchCount → { rows, estimated: false }.
+ * Le tri porte sur l'indice de colonne (model.sortKey).
  */
 export function createResultModel(result) {
   const rows = result.rows;
@@ -56,7 +57,8 @@ export function createResultModel(result) {
     let ordered = rows;
     const key = sort?.[0];
     if (key) {
-      const index = result.columns.findIndex((c) => c.name === key.column);
+      // Par indice (voir sortKey) : deux colonnes peuvent porter le même nom (jointure, `?column?`).
+      const index = typeof key.column === 'number' ? key.column : result.columns.findIndex((c) => c.name === key.column);
       if (index >= 0) {
         const sign = key.descending ? -1 : 1;
         ordered = [...rows].sort((r1, r2) => sign * compareValues(r1[index], r2[index]));
@@ -70,5 +72,8 @@ export function createResultModel(result) {
     };
   }
   const fetchCount = async () => ({ rows: rows.length, estimated: false });
-  return createGridModel({ fetchPage, fetchCount, pageSize: 1000 });
+  const model = createGridModel({ fetchPage, fetchCount, pageSize: 1000 });
+  /** Clé de tri d'une colonne pour la grille : son indice. */
+  model.sortKey = (_column, index) => index;
+  return model;
 }

@@ -81,7 +81,7 @@ export function createResultPanel({ onError }) {
     const selection = createSelection();
     grid = {
       model, selection,
-      grid: createGrid({ model, selection, kind: 'view', onError, onContextMenu: openCellMenu }),
+      grid: createGrid({ model, selection, kind: 'result', onError, onContextMenu: openCellMenu }),
     };
     fill(body, grid.grid.el);
     grid.grid.show();

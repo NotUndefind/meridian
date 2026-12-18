@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   changesLabel, statusText, savedText, discardText, displayRow, tableRect, rowsInRect,
   readOnlyReason, draftDisplay, editorText, editorChanged, needsTextarea, sameColumns, shortcut, gridKey, isTextField, saveDraft, guardDraft,
-  queryCloseNeedsConfirm,
+  queryCloseNeedsConfirm, disconnectNeedsConfirm,
 } from '../js/editing.js';
 import { createDraft } from '../js/draft-model.js';
 
@@ -78,6 +78,7 @@ test('readOnlyReason', () => {
   const d = createDraft({ columns, primaryKey: ['id'] });
   const ro = createDraft({ columns, primaryKey: [] });
   assert.equal(readOnlyReason({ kind: 'view', draft: ro, col: 1, value: T('a') }), 'Lecture seule : vue');
+  assert.equal(readOnlyReason({ kind: 'result', draft: null, col: 1, value: T('a') }), 'Lecture seule : résultat de requête');
   assert.equal(readOnlyReason({ kind: 'table', draft: ro, col: 1, value: T('a') }), 'Lecture seule : table sans clé primaire');
   assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 3, value: T('x') }), 'Type non éditable');
   assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 1, value: { t: 'Bytes', v: { len: 1 } } }), 'Type non éditable');
@@ -226,4 +227,12 @@ test('queryCloseNeedsConfirm : texte non vide seulement', () => {
   assert.equal(queryCloseNeedsConfirm(''), false);
   assert.equal(queryCloseNeedsConfirm('  \n\t '), false);
   assert.equal(queryCloseNeedsConfirm(' SELECT 1 '), true);
+});
+
+test('disconnectNeedsConfirm : au moins un onglet de requête non vide', () => {
+  const q = (text) => ({ kind: 'query', text: () => text });
+  const grid = { kind: 'table', draft: null };
+  assert.equal(disconnectNeedsConfirm([]), false);
+  assert.equal(disconnectNeedsConfirm([grid, q(''), q('  \n')]), false);
+  assert.equal(disconnectNeedsConfirm([grid, q(''), q(' SELECT 1 ')]), true);
 });

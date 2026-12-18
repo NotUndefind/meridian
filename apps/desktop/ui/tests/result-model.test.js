@@ -43,3 +43,14 @@ test('createResultModel : comptage exact = result.rows.length (pas total_rows)',
   assert.equal(m.totalEstimated, false);
   assert.equal(m.rowCount, 2);
 });
+
+test('createResultModel : tri par indice de colonne (noms en double)', async () => {
+  const col = { name: 'id', type_name: 'int', editable: false, kind: 'number' };
+  const result = { columns: [col, col], rows: [[I('1'), I('9')], [I('2'), I('5')]], total_rows: 2, affected: null, elapsed_ms: 0 };
+  const m = createResultModel(result);
+  assert.equal(m.sortKey(col, 1), 1);
+  m.toggleSort(m.sortKey(col, 1));
+  await m.ensureRange(0, 1);
+  assert.deepEqual([0, 1].map((i) => m.rowAt(i)[1]), [I('5'), I('9')]);
+  assert.deepEqual(m.sort, [{ column: 1, descending: false }]);
+});

@@ -61,6 +61,7 @@ export function rowsInRect(rect, newRows, rowAt, loadedEnd = Infinity) {
  */
 export function readOnlyReason({ kind, draft, col, value, saving = false, keyFailed = false }) {
   if (kind === 'view') return 'Lecture seule : vue';
+  if (kind === 'result') return 'Lecture seule : résultat de requête';
   if (saving) return 'Enregistrement…';
   if (!draft) return keyFailed ? 'Lecture seule : clé primaire indisponible' : 'Lecture seule : chargement de la clé primaire…';
   if (draft.readOnly) return 'Lecture seule : table sans clé primaire';
@@ -155,6 +156,10 @@ export async function saveDraft(draft, { apply, reload }) {
 
 /** Fermer un onglet de requête perd son texte : confirmation seulement s'il n'est pas vide. */
 export const queryCloseNeedsConfirm = (text) => text.trim() !== '';
+
+/** Entrées d'onglets → true si une requête ouverte a du texte (il serait perdu à la déconnexion). */
+export const disconnectNeedsConfirm = (entries) =>
+  entries.some((entry) => entry.kind === 'query' && queryCloseNeedsConfirm(entry.text()));
 
 /** Avant une action qui perdrait le brouillon : confirm(count) → true pour jeter. → true si l'action peut continuer. */
 export async function guardDraft(draft, confirm) {

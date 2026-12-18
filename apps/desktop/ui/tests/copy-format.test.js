@@ -88,3 +88,9 @@ test('JSON : Decimal à plus de 15 chiffres reste une chaîne', () => {
   const out = JSON.parse(toJSON([{ name: 'd' }], [[{ t: 'Decimal', v: '1234567890.123456789' }]]));
   assert.deepEqual(out, [{ d: '1234567890.123456789' }]);
 });
+
+test('JSON : noms de colonnes en double suffixés (id, id_2)', () => {
+  const c = [{ name: 'id' }, { name: 'id' }, { name: 'id_2' }, { name: 'id' }];
+  const out = JSON.parse(toJSON(c, [[I('1'), I('2'), I('3'), I('4')]]));
+  assert.deepEqual(out, [{ id: 1, id_2: 2, id_2_2: 3, id_3: 4 }]);
+});
