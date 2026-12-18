@@ -99,6 +99,17 @@ fn host_key_error(status: HostKeyStatus, info: HostKeyInfo, host: &str, port: u1
     }
 }
 
+/// Mot de passe à envoyer : jamais un mot de passe vide par défaut.
+fn password_secret<'a>(ssh: &SshConfig, secret: Option<&'a str>, port: u16) -> Result<&'a str> {
+    match secret {
+        Some(s) if !s.is_empty() => Ok(s),
+        _ => Err(CoreError::Connection(format!(
+            "Mot de passe SSH manquant pour {}@{}:{port}",
+            ssh.user, ssh.host
+        ))),
+    }
+}
+
 async fn authenticate(
     handle: &mut Handle<Client>,
     ssh: &SshConfig,
@@ -110,7 +121,7 @@ async fn authenticate(
     };
     let result: AuthResult = match &ssh.auth {
         SshAuth::Password => handle
-            .authenticate_password(&ssh.user, secret.unwrap_or_default())
+            .authenticate_password(&ssh.user, password_secret(ssh, secret, port)?)
             .await
             .map_err(ssh_err)?,
         SshAuth::Key { path } => {
@@ -262,4 +273,31 @@ pub async fn open_tunnel(
         listener: task,
         runtime: tokio::runtime::Handle::current(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> SshConfig {
+        SshConfig {
+            host: "bastion".into(),
+            port: Some(2222),
+            user: "me".into(),
+            auth: SshAuth::Password,
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_password_fails_before_auth() {
+        for secret in [None, Some("")] {
+            match password_secret(&cfg(), secret, 2222) {
+                Err(CoreError::Connection(m)) => {
+                    assert_eq!(m, "Mot de passe SSH manquant pour me@bastion:2222")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(password_secret(&cfg(), Some("pw"), 2222).unwrap(), "pw");
+    }
 }
