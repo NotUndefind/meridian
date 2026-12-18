@@ -112,7 +112,7 @@ export function createDraft({ columns, primaryKey }) {
     toggleDelete,
     removeNew,
     canEdit: (i, value) => !readOnly && columns[i]?.editable !== false && !NON_EDITABLE.has(value?.t),
-    get newRows() { return news; },
+    get newRows() { return [...news]; },
     cell(row, i) {
       const cells = edits.get(keyOf(row))?.cells;
       return cells?.has(i) ? { edited: true, text: cells.get(i) } : { edited: false, text: valueToText(row[i]) };

@@ -118,7 +118,9 @@ test('setNewCell, removeNew, newRows en tête', () => {
   const a = d.addRow(); const b = d.addRow();
   assert.deepEqual(d.newRows.map((r) => r.id), [b, a]);
   d.setNewCell(a, 1, null);
-  assert.deepEqual(d.toChanges().find((c) => c.kind === 'insert').values, []);
+  // Ordre d'affichage : b (récent) puis a ; les inserts suivent cet ordre.
+  const inserts = d.toChanges().filter((c) => c.kind === 'insert');
+  assert.deepEqual(inserts.map((c) => c.values), [[], [{ column: 'n', value: null }]]);
   assert.equal(d.newRows[1].texts.get(1), null);
   d.removeNew(b);
   assert.equal(d.count, 1);
