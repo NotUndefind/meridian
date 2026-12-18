@@ -147,17 +147,28 @@ impl Store {
             newer_format: false,
         };
         let path = dir.join(FILE_NAME);
-        let parsed = match std::fs::read(&path) {
+        let raw = match std::fs::read(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return store,
-            Ok(raw) => serde_json::from_slice::<FileContent>(&raw).ok(),
+            Ok(raw) => Some(raw),
             Err(_) => None,
         };
-        match parsed {
+        // Version lue indépendamment du reste : un fichier plus récent qu'on ne sait
+        // pas relire n'est ni sauvegardé en .bak ni jamais écrasé.
+        #[derive(Deserialize)]
+        struct VersionOnly {
+            version: u32,
+        }
+        let version = raw
+            .as_deref()
+            .and_then(|r| serde_json::from_slice::<VersionOnly>(r).ok())
+            .map(|v| v.version);
+        store.newer_format = version.is_some_and(|v| v > FILE_VERSION);
+        match raw.and_then(|r| serde_json::from_slice::<FileContent>(&r).ok()) {
             Some(content) => {
-                store.newer_format = content.version > FILE_VERSION;
                 store.connections = content.connections;
                 store.groups = content.groups;
             }
+            None if store.newer_format => {}
             None => {
                 store.backup_failed =
                     std::fs::copy(&path, dir.join(format!("{FILE_NAME}.bak"))).is_err();
@@ -430,5 +441,21 @@ mod tests {
             other => panic!("attendu Io, obtenu {other:?}"),
         }
         assert_eq!(std::fs::read(&path).unwrap(), json.as_bytes());
+    }
+
+    #[test]
+    fn newer_unparsable_version_is_never_overwritten() {
+        let d = tempdir();
+        let json = r#"{"version":3,"connections":[
+            {"id":"a","name":"Pg","engine":"postgres","ssl":"autre_mode"}]}"#;
+        let path = d.path().join("connections.json");
+        std::fs::write(&path, json).unwrap();
+        let s = Store::load(d.path());
+        match s.save() {
+            Err(CoreError::Io(m)) => assert!(m.contains("version plus récente"), "{m}"),
+            other => panic!("attendu Io, obtenu {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), json.as_bytes());
+        assert!(!d.path().join("connections.json.bak").exists());
     }
 }
