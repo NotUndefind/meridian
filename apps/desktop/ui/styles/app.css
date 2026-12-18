@@ -313,3 +313,9 @@ html.is-browser .sidebar { background: var(--sidebar-fallback); }
 }
 .menu-item:hover, .menu-item:focus-visible { background: var(--surface-2); outline: none; }
 .menu-item--danger { color: var(--red); }
+
+/* ---------- SSH / SSL ---------- */
+.sheet-text--tight { margin-bottom: 6px; }
+.fingerprint { font-family: var(--font-mono, ui-monospace, Menlo, monospace); font-size: var(--fs-xs); user-select: text; -webkit-user-select: text; word-break: break-all; margin-bottom: 18px; color: var(--ink); }
+.field-hint { color: var(--ink-3); font-size: var(--fs-xs); }
+.ssh-block { margin-bottom: 6px; }

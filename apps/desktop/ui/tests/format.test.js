@@ -51,3 +51,10 @@ test('gridStatus préfixe un total estimé', () => {
   const text = gridStatus({ columns: [{ name: 'a' }], error: null, reachedCount: 300, total: 1204000, totalEstimated: true });
   assert.match(text, /^300 \/ ~1\s204\s000 lignes$/u);
 });
+
+test('connectionLabel : « · SSH » seulement pour une connexion à tunnel', async () => {
+  const { connectionLabel } = await import('../js/format.js');
+  assert.equal(connectionLabel({ name: 'Prod', ssh: null }), 'Prod');
+  assert.equal(connectionLabel({ name: 'Prod' }), 'Prod');
+  assert.equal(connectionLabel({ name: 'Prod', ssh: { host: 'b' } }), 'Prod · SSH');
+});

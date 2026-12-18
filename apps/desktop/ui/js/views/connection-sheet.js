@@ -3,8 +3,10 @@
 import { api, errorMessage } from '../api.js';
 import { h, button, openSheet, toast } from '../ui.js';
 import { createGroupOnce } from '../connections-model.js';
+import { hostTrust } from './host-key-sheet.js';
+import { withHostTrust } from '../host-trust.js';
 import {
-  DEFAULT_PORTS, emptyForm, formFromConnection, validateForm, connectionFromForm, formFromParsedUrl,
+  DEFAULT_PORTS, DEFAULT_SSH_PORT, emptyForm, setSshAuth, formFromConnection, validateForm, connectionFromForm, formFromParsedUrl,
 } from '../connection-form.js';
 
 /** Couleurs vives de tokens.css (enregistrées par nom, rendues via var(--nom) pour suivre le thème). */
@@ -18,6 +20,7 @@ export const colorValue = (name) => (COLOR_NAMES.has(name) ? `var(--${name})` : 
 
 const ENGINES = [['postgres', 'PostgreSQL'], ['mysql', 'MySQL'], ['sqlite', 'SQLite']];
 const NEW_GROUP = '__new__';
+const SSL_MODES = [['off', 'Désactivé'], ['verify', 'Requis, certificat vérifié'], ['no_verify', 'Requis, sans vérification']];
 
 /**
  * Ouvre la feuille → connexion enregistrée, ou null si annulée.
@@ -65,9 +68,60 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
     });
     passwordInput.addEventListener('input', () => { form.password = passwordInput.value; form.passwordTouched = true; });
     const databaseInput = text('database', 'c-database');
-    const sslInput = h('input', { type: 'checkbox', id: 'c-ssl' });
-    sslInput.checked = form.ssl !== 'off' && form.ssl !== false;
-    sslInput.addEventListener('change', () => { form.ssl = sslInput.checked; });
+    const sslInput = h('select', { class: 'select', id: 'c-ssl' },
+      SSL_MODES.map(([value, label]) => h('option', { value }, label)));
+    const sslHint = h('p', { class: 'field-hint', hidden: true }, 'Le trafic est chiffré, mais l\'identité du serveur n\'est pas vérifiée.');
+    sslInput.addEventListener('change', () => { form.ssl = sslInput.value; sync(); });
+
+    // --- Tunnel SSH ---
+    const secretPlaceholder = editing ? 'Inchangé' : '';
+    const sshCheck = h('input', { type: 'checkbox', id: 'c-ssh' });
+    sshCheck.addEventListener('change', () => { form.ssh = sshCheck.checked; sync(); });
+    const sshHostInput = text('sshHost', 'c-sshHost', { placeholder: 'bastion.exemple.com' });
+    const sshPortInput = text('sshPort', 'c-sshPort', { inputMode: 'numeric', placeholder: String(DEFAULT_SSH_PORT) });
+    const sshUserInput = text('sshUser', 'c-sshUser');
+    const secretInput = (id, label) => {
+      const input = h('input', {
+        class: 'field-input', id, type: 'password', autocomplete: 'new-password', spellcheck: false,
+        placeholder: secretPlaceholder, 'aria-label': label,
+      });
+      input.addEventListener('input', () => { form.sshSecret = input.value; form.sshSecretTouched = true; });
+      return input;
+    };
+    const sshPasswordInput = secretInput('c-sshSecret', 'Mot de passe SSH');
+    const sshPassphraseInput = secretInput('c-sshPassphrase', 'Phrase secrète');
+    const sshKeyInput = text('sshKeyPath', 'c-sshKeyPath', { placeholder: '~/.ssh/id_ed25519' });
+    const SSH_AUTHS = [['password', 'Mot de passe'], ['key', 'Clé privée']];
+    const sshAuthBtns = SSH_AUTHS.map(([value, label]) => {
+      const b = h('button', { type: 'button', class: 'seg-btn', role: 'radio', 'aria-checked': 'false' }, label);
+      b.addEventListener('click', () => { Object.assign(form, setSshAuth(form, value)); sync(); });
+      return b;
+    });
+    const sshAuthSeg = h('div', { class: 'segmented', role: 'radiogroup', 'aria-label': 'Méthode SSH' }, sshAuthBtns);
+    const chooseKey = async () => {
+      try {
+        const path = await api.pickSshKey();
+        if (!path) return;
+        form.sshKeyPath = path;
+        clearError('sshKeyPath');
+        sync();
+      } catch (err) {
+        toast(errorMessage(err), 'red');
+      }
+    };
+    const sshPasswordField = h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'c-sshSecret' }, 'Mot de passe SSH'), sshPasswordInput);
+    const sshKeyField = h('div', null,
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'c-sshKeyPath' }, 'Clé privée'),
+        h('div', { class: 'field-row' }, sshKeyInput, button('Choisir…', { onClick: chooseKey })), errorLine('sshKeyPath')),
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'c-sshPassphrase' }, 'Phrase secrète'), sshPassphraseInput));
+    const sshFields = h('div', { class: 'ssh-block' },
+      h('div', { class: 'field-split' },
+        h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'c-sshHost' }, 'Hôte SSH'), sshHostInput, errorLine('sshHost')),
+        h('div', { class: 'field field--port' }, h('label', { class: 'field-label', for: 'c-sshPort' }, 'Port'), sshPortInput, errorLine('sshPort'))),
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'c-sshUser' }, 'Utilisateur SSH'), sshUserInput, errorLine('sshUser')),
+      h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Authentification'), h('div', null, sshAuthSeg)),
+      sshPasswordField,
+      sshKeyField);
     const fileInput = h('input', { class: 'field-input', id: 'c-file', type: 'text', readOnly: true, placeholder: 'Aucun fichier choisi', tabIndex: -1 });
 
     const fillUrl = async () => {
@@ -101,7 +155,10 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
       h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'c-user' }, 'Utilisateur'), userInput),
       h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'c-password' }, 'Mot de passe'), passwordInput),
       h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'c-database' }, 'Base'), databaseInput),
-      h('label', { class: 'check', for: 'c-ssl' }, sslInput, 'SSL'));
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'c-ssl' }, 'SSL'),
+        h('span', { class: 'select-wrap' }, sslInput), sslHint),
+      h('label', { class: 'check', for: 'c-ssh' }, sshCheck, 'Tunnel SSH'),
+      sshFields);
 
     const chooseFile = async () => {
       try {
@@ -130,7 +187,21 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
       userInput.value = form.user;
       passwordInput.value = form.passwordTouched ? form.password : '';
       databaseInput.value = form.database;
-      sslInput.checked = form.ssl !== 'off' && form.ssl !== false;
+      sslInput.value = form.ssl;
+      sslHint.hidden = form.ssl !== 'no_verify';
+      sshCheck.checked = form.ssh;
+      sshFields.hidden = !form.ssh;
+      sshHostInput.value = form.sshHost;
+      sshPortInput.value = form.sshPort;
+      sshUserInput.value = form.sshUser;
+      sshKeyInput.value = form.sshKeyPath;
+      const key = form.sshAuth === 'key';
+      sshAuthBtns.forEach((b, i) => b.setAttribute('aria-checked', String(SSH_AUTHS[i][0] === form.sshAuth)));
+      sshPasswordField.hidden = key;
+      sshKeyField.hidden = !key;
+      const secret = form.sshSecretTouched ? form.sshSecret : '';
+      sshPasswordInput.value = secret;
+      sshPassphraseInput.value = secret;
       fileInput.value = form.file;
       fileInput.title = form.file;
     }
@@ -181,7 +252,8 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
       setBusy(true);
       testBtn.textContent = 'Test…';
       try {
-        await api.testConnection(payload.connection, payload.password);
+        await withHostTrust(
+          () => api.testConnection(payload.connection, payload.password, payload.sshSecret), hostTrust);
         toast('Connexion réussie', 'green');
       } catch (err) {
         toast(errorMessage(err), 'red');
@@ -200,7 +272,7 @@ export function openConnectionSheet({ groups, connection = null, focusUrl = fals
       setBusy(true);
       try {
         payload.connection.group_id = newGroup ? await newGroupId(newGroup) : groupSelect.value || null;
-        close(await api.saveConnection(payload.connection, payload.password));
+        close(await api.saveConnection(payload.connection, payload.password, payload.sshSecret));
       } catch (err) {
         toast(errorMessage(err), 'red');
         setBusy(false);

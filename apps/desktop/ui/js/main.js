@@ -4,6 +4,8 @@
 import { api, isTauri, errorMessage } from './api.js';
 import { toast } from './ui.js';
 import { confirmDelete } from './views/confirm-sheet.js';
+import { hostTrust } from './views/host-key-sheet.js';
+import { withHostTrust, CANCELLED } from './host-trust.js';
 import { mountHome } from './views/home.js';
 import { openConnectionSheet } from './views/connection-sheet.js';
 import { mountWorkspace } from './views/workspace.js';
@@ -58,10 +60,11 @@ async function openConnection(connection) {
   opening = true;
   home.setBusy(connection.id);
   try {
-    const sessionId = await api.connect(connection.id);
+    const sessionId = await withHostTrust(() => api.connect(connection.id), hostTrust);
     showWorkspace(sessionId, connection);
   } catch (err) {
-    toast(`Connexion impossible : ${errorMessage(err)}`, 'red');
+    if (err?.code === CANCELLED) toast(errorMessage(err), 'orange');
+    else toast(`Connexion impossible : ${errorMessage(err)}`, 'red');
   } finally {
     opening = false;
     home.setBusy(null);
