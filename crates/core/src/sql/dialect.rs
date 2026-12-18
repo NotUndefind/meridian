@@ -19,6 +19,10 @@ pub trait Dialect: Send + Sync {
     fn byte_length(&self, expr: &str) -> String;
     /// `n` premiers octets d'une valeur binaire, en hexadécimal minuscule.
     fn hex_prefix(&self, expr: &str, n: u32) -> String;
+    /// Insertion d'une ligne n'utilisant que les valeurs par défaut.
+    fn insert_default_values(&self, table: &str) -> String {
+        format!("INSERT INTO {table} DEFAULT VALUES")
+    }
 }
 
 fn quote_with(ident: &str, q: char) -> String {
@@ -81,6 +85,9 @@ impl Dialect for MySql {
     }
     fn hex_prefix(&self, expr: &str, n: u32) -> String {
         format!("LOWER(HEX(LEFT({expr}, {n})))")
+    }
+    fn insert_default_values(&self, table: &str) -> String {
+        format!("INSERT INTO {table} () VALUES ()")
     }
 }
 

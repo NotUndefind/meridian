@@ -126,6 +126,29 @@ pub struct Page {
     pub has_more: bool,
 }
 
+/// Colonne de clé et valeur courante identifiant une ligne.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyPart {
+    pub column: String,
+    pub value: Value,
+}
+
+/// Affectation d'une colonne ; `None` vaut `NULL`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Assign {
+    pub column: String,
+    pub value: Option<String>,
+}
+
+/// Modification d'une ligne.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Change {
+    Update { key: Vec<KeyPart>, set: Vec<Assign> },
+    Insert { values: Vec<Assign> },
+    Delete { key: Vec<KeyPart> },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

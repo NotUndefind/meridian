@@ -1,4 +1,5 @@
-use crate::model::{Filter, FilterOp, PageQuery, TableRef};
+use crate::error::{CoreError, Result};
+use crate::model::{Assign, Change, Filter, FilterOp, KeyPart, PageQuery, TableRef, Value};
 use crate::sql::dialect::Dialect;
 
 /// Requête SQL et ses paramètres liés.
@@ -191,12 +192,239 @@ pub fn count_rows(d: &dyn Dialect, t: &TableRef, filters: &[Filter]) -> Built {
     Built { sql, params }
 }
 
+/// Texte d'une valeur de clé primaire, lié comme paramètre.
+pub fn key_text(v: &Value) -> Result<String> {
+    match v {
+        Value::Int(i) => Ok(i.to_string()),
+        Value::Bool(b) => Ok(if *b { "1" } else { "0" }.to_string()),
+        Value::Float(f) => Ok(f.to_string()),
+        Value::Decimal(s)
+        | Value::Text(s)
+        | Value::Date(s)
+        | Value::Time(s)
+        | Value::Timestamp(s)
+        | Value::Uuid(s) => Ok(s.clone()),
+        Value::Null => Err(CoreError::Invalid("Clé primaire NULL".into())),
+        Value::Json(_) | Value::Bytes { .. } | Value::Array(_) | Value::Unknown { .. } => Err(
+            CoreError::Unsupported("Clé primaire de type non pris en charge".into()),
+        ),
+    }
+}
+
+/// ` WHERE k1 = $n AND …` ; les valeurs de clé vont dans `params`.
+fn key_clause(d: &dyn Dialect, key: &[KeyPart], params: &mut Vec<Param>) -> Result<String> {
+    if key.is_empty() {
+        return Err(CoreError::Invalid("Clé primaire manquante".into()));
+    }
+    let mut rules = Vec::with_capacity(key.len());
+    for k in key {
+        params.push(Some(key_text(&k.value)?));
+        rules.push(format!(
+            "{} = {}",
+            d.quote_ident(&k.column),
+            d.placeholder(params.len())
+        ));
+    }
+    Ok(format!(" WHERE {}", rules.join(" AND ")))
+}
+
+fn bind_assigns(d: &dyn Dialect, assigns: &[Assign], params: &mut Vec<Param>) -> Vec<String> {
+    assigns
+        .iter()
+        .map(|a| {
+            params.push(a.value.clone());
+            format!(
+                "{} = {}",
+                d.quote_ident(&a.column),
+                d.placeholder(params.len())
+            )
+        })
+        .collect()
+}
+
+/// Construit l'`UPDATE`, l'`INSERT` ou le `DELETE` d'une modification ;
+/// toutes les valeurs sont liées en paramètres (SET d'abord, puis clé).
+pub fn build_change(d: &dyn Dialect, t: &TableRef, c: &Change) -> Result<Built> {
+    let table = qualified_table(d, t);
+    let mut params = Vec::new();
+    let sql = match c {
+        Change::Update { key, set } => {
+            if set.is_empty() {
+                return Err(CoreError::Invalid("Aucune colonne à modifier".into()));
+            }
+            let sets = bind_assigns(d, set, &mut params);
+            let clause = key_clause(d, key, &mut params)?;
+            format!("UPDATE {table} SET {}{clause}", sets.join(", "))
+        }
+        Change::Delete { key } => {
+            let clause = key_clause(d, key, &mut params)?;
+            format!("DELETE FROM {table}{clause}")
+        }
+        Change::Insert { values } => {
+            if values.is_empty() {
+                d.insert_default_values(&table)
+            } else {
+                let cols: Vec<String> = values.iter().map(|a| d.quote_ident(&a.column)).collect();
+                let marks: Vec<String> = values
+                    .iter()
+                    .map(|a| {
+                        params.push(a.value.clone());
+                        d.placeholder(params.len())
+                    })
+                    .collect();
+                format!(
+                    "INSERT INTO {table} ({}) VALUES ({})",
+                    cols.join(", "),
+                    marks.join(", ")
+                )
+            }
+        }
+    };
+    Ok(Built { sql, params })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Filter, FilterOp, PageQuery, Sort, TableRef};
+    use crate::error::CoreError;
+    use crate::model::{
+        Assign, Change, Filter, FilterOp, KeyPart, PageQuery, Sort, TableRef, Value,
+    };
     use crate::sql::dialect::{MySql, Postgres, Sqlite};
     use serde_json::json;
+
+    fn tref(schema: Option<&str>, db: Option<&str>) -> TableRef {
+        TableRef {
+            database: db.map(Into::into),
+            schema: schema.map(Into::into),
+            name: "t".into(),
+        }
+    }
+
+    fn kp(column: &str, value: Value) -> KeyPart {
+        KeyPart {
+            column: column.into(),
+            value,
+        }
+    }
+
+    fn asg(column: &str, value: Option<&str>) -> Assign {
+        Assign {
+            column: column.into(),
+            value: value.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn key_text_keeps_big_ints() {
+        assert_eq!(
+            key_text(&Value::Int(9007199254740993)).unwrap(),
+            "9007199254740993"
+        );
+        assert_eq!(key_text(&Value::Bool(true)).unwrap(), "1");
+        assert_eq!(key_text(&Value::Bool(false)).unwrap(), "0");
+        assert_eq!(key_text(&Value::Text("a".into())).unwrap(), "a");
+        assert!(matches!(key_text(&Value::Null), Err(CoreError::Invalid(_))));
+        assert!(matches!(
+            key_text(&Value::Bytes {
+                len: 1,
+                preview_hex: "00".into()
+            }),
+            Err(CoreError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn update_sets_then_keys() {
+        let c = Change::Update {
+            key: vec![kp("id", Value::Int(7))],
+            set: vec![asg("name", Some("Zoé")), asg("note", None)],
+        };
+        let b = build_change(&Postgres, &tref(Some("public"), None), &c).unwrap();
+        assert_eq!(
+            b.sql,
+            r#"UPDATE "public"."t" SET "name" = $1, "note" = $2 WHERE "id" = $3"#
+        );
+        assert_eq!(b.params, vec![Some("Zoé".into()), None, Some("7".into())]);
+    }
+
+    #[test]
+    fn assign_empty_string_is_not_null() {
+        let c = Change::Update {
+            key: vec![kp("id", Value::Int(1))],
+            set: vec![asg("name", Some(""))],
+        };
+        let b = build_change(&Sqlite, &tref(Some("main"), None), &c).unwrap();
+        assert_eq!(b.params[0], Some(String::new()));
+    }
+
+    #[test]
+    fn delete_with_composite_key() {
+        let c = Change::Delete {
+            key: vec![kp("a", Value::Int(1)), kp("b", Value::Text("x".into()))],
+        };
+        let b = build_change(&MySql, &tref(None, Some("shop")), &c).unwrap();
+        assert_eq!(b.sql, "DELETE FROM `shop`.`t` WHERE `a` = ? AND `b` = ?");
+        assert_eq!(b.params, vec![Some("1".into()), Some("x".into())]);
+    }
+
+    #[test]
+    fn insert_with_and_without_columns() {
+        let with = Change::Insert {
+            values: vec![asg("n", Some("v"))],
+        };
+        let b = build_change(&Sqlite, &tref(Some("main"), None), &with).unwrap();
+        assert_eq!(b.sql, r#"INSERT INTO "main"."t" ("n") VALUES (?)"#);
+        assert_eq!(b.params, vec![Some("v".into())]);
+        let none = Change::Insert { values: vec![] };
+        let b = build_change(&Sqlite, &tref(Some("main"), None), &none).unwrap();
+        assert_eq!(b.sql, r#"INSERT INTO "main"."t" DEFAULT VALUES"#);
+        assert!(b.params.is_empty());
+        let b = build_change(&MySql, &tref(None, Some("shop")), &none).unwrap();
+        assert_eq!(b.sql, "INSERT INTO `shop`.`t` () VALUES ()");
+    }
+
+    #[test]
+    fn update_without_set_or_key_is_invalid() {
+        let t = tref(Some("main"), None);
+        let no_set = Change::Update {
+            key: vec![kp("id", Value::Int(1))],
+            set: vec![],
+        };
+        assert!(matches!(
+            build_change(&Sqlite, &t, &no_set),
+            Err(CoreError::Invalid(_))
+        ));
+        let no_key = Change::Update {
+            key: vec![],
+            set: vec![asg("n", Some("x"))],
+        };
+        assert!(matches!(
+            build_change(&Sqlite, &t, &no_key),
+            Err(CoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            build_change(&Sqlite, &t, &Change::Delete { key: vec![] }),
+            Err(CoreError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn change_json_shape() {
+        let c: Change = serde_json::from_value(json!({
+            "kind":"update",
+            "key":[{"column":"id","value":{"t":"Int","v":"1"}}],
+            "set":[{"column":"n","value":"x"},{"column":"m","value":null}]
+        }))
+        .unwrap();
+        assert_eq!(
+            c,
+            Change::Update {
+                key: vec![kp("id", Value::Int(1))],
+                set: vec![asg("n", Some("x")), asg("m", None)],
+            }
+        );
+    }
 
     #[test]
     fn select_page_reserved_word_table() {
