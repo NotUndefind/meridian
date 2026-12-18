@@ -19,7 +19,7 @@ const TIP_MS = 2500;
 
 /**
  * Renvoie { el, show(), hide(), destroy(), refresh(), scrollToTop(), focus(), commitEditor() }.
- * - draft() → brouillon courant ou null (lecture seule tant qu'il n'existe pas) ; kind : 'table' | 'view' ;
+ * - draft() → brouillon courant ou null (lecture seule tant qu'il n'existe pas) ; kind : 'table' | 'view' | 'result' ;
  * - saving() → true pendant un enregistrement (brouillon verrouillé) ; keyFailed() → la clé primaire n'a pas pu être lue ;
  * - onError(err) affiche les erreurs de chargement ;
  * - onContextMenu(e, { row, col }) au clic droit sur une cellule (sélectionnée au préalable) ;
@@ -47,12 +47,15 @@ export function createGrid({
   const schedule = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; render(); }); };
   const newRows = () => draft()?.newRows ?? [];
 
-  async function sortBy(name) {
+  // Clé de tri d'une colonne : son nom (tables), ou ce que fournit le modèle (indice pour un résultat SQL).
+  const sortKey = (column, index) => (model.sortKey ? model.sortKey(column, index) : column.name);
+
+  async function sortBy(key) {
     if (!(await beforeSort())) return;
     // Les lignes changent de place : l'ancienne sélection n'a plus de sens.
     scroller.scrollTop = 0;
     selection.clear();
-    model.toggleSort(name);
+    model.toggleSort(key);
   }
 
   function renderHeader() {
@@ -62,12 +65,13 @@ export function createGrid({
     headerKey = key;
     scroller.style.setProperty('--grid-w', `${model.columns.length * COL_W}px`);
     scroller.style.setProperty('--col-w', `${COL_W}px`);
-    fill(header, model.columns.map((c) => {
-      const dir = sort?.column === c.name ? (sort.descending ? 'descending' : 'ascending') : null;
+    fill(header, model.columns.map((c, j) => {
+      const key = sortKey(c, j);
+      const dir = sort?.column === key ? (sort.descending ? 'descending' : 'ascending') : null;
       return h('button', {
         type: 'button', class: 'grid-th', role: 'columnheader', 'aria-sort': dir || 'none',
         title: c.type_name ? `${c.name} — ${c.type_name}` : c.name,
-        onClick: () => sortBy(c.name),
+        onClick: () => sortBy(key),
       },
       h('span', { class: 'grid-th-name' }, c.name),
       dir && h('span', { class: 'grid-th-sort', 'aria-hidden': 'true' }, dir === 'ascending' ? '▲' : '▼'));

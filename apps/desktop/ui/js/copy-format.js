@@ -52,8 +52,20 @@ function jsonValue(v) {
   }
 }
 
+/** Clés JSON uniques : un nom déjà pris reçoit un suffixe (`id`, `id_2`, …) au lieu d'écraser la colonne précédente. */
+function uniqueKeys(columns) {
+  const taken = new Set();
+  return columns.map(({ name }) => {
+    let key = name;
+    for (let n = 2; taken.has(key); n++) key = `${name}_${n}`;
+    taken.add(key);
+    return key;
+  });
+}
+
 export function toJSON(columns, rows) {
-  const objects = rows.map((row) => Object.fromEntries(columns.map((c, i) => [c.name, jsonValue(row[i])])));
+  const keys = uniqueKeys(columns);
+  const objects = rows.map((row) => Object.fromEntries(keys.map((key, i) => [key, jsonValue(row[i])])));
   return JSON.stringify(objects, null, 2);
 }
 

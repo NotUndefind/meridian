@@ -2436,6 +2436,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "dirs 5.0.1",
+ "futures-util",
  "hmac 0.12.1",
  "keyring",
  "mysql_async",

@@ -6,8 +6,8 @@ use meridian_core::driver::mysql::MySqlDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, RowCount, Sort,
-    TableRef, Value,
+    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, QueryChannel,
+    RowCount, Sort, TableRef, Value,
 };
 use meridian_core::store::{ConnectionConfig, SslMode};
 use serde_json::json;
@@ -57,8 +57,8 @@ async fn objects_lists_tables_then_views() {
         let list: Vec<_> = objs[0]
             .objects
             .iter()
-            // Les tables `edit_*` sont créées par les tests d'écriture.
-            .filter(|o| !o.name.starts_with("edit_"))
+            // Les tables `edit_*` et `q_*` sont créées par les tests d'écriture.
+            .filter(|o| !o.name.starts_with("edit_") && !o.name.starts_with("q_"))
             .map(|o| (o.name.as_str(), o.kind))
             .collect();
         assert_eq!(
@@ -626,6 +626,233 @@ async fn enum_values_cached_until_objects_refresh() {
         assert_eq!(
             values(d.page(&by_id(t, 10)).await.unwrap()),
             ["a", "b", "c"],
+            "{server}"
+        );
+    }
+}
+
+fn ch(id: &str) -> QueryChannel {
+    QueryChannel {
+        id: id.into(),
+        database: None,
+    }
+}
+
+async fn first_cell(d: &MySqlDriver, channel: &QueryChannel, sql: &str) -> Value {
+    d.run(channel, sql, 1000).await.unwrap().rows[0][0].clone()
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_run_returns_typed_rows() {
+    for (server, cfg, pw) in servers() {
+        let r = driver(&cfg, &pw)
+            .await
+            .run(
+                &ch("q"),
+                "SELECT 1 AS a, 'x' AS b, NULL AS c, CAST('2026-01-02' AS DATE) AS d",
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.rows[0],
+            vec![
+                Value::Int(1),
+                Value::Text("x".into()),
+                Value::Null,
+                Value::Date("2026-01-02".into())
+            ],
+            "{server}"
+        );
+        assert_eq!(r.columns[0].name, "a", "{server}");
+        assert_eq!(r.columns[3].kind, ColumnKind::Date, "{server}");
+        assert!(r.columns.iter().all(|c| !c.editable), "{server}");
+        assert_eq!((r.total_rows, r.affected), (1, None), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_result_is_capped_and_counted() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let depth = if server == "mysql" {
+            "SET SESSION cte_max_recursion_depth = 300000"
+        } else {
+            "SET SESSION max_recursive_iterations = 300000"
+        };
+        d.run(&ch("q"), depth, 1000).await.unwrap();
+        let r = d
+            .run(
+                &ch("q"),
+                "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 200000) \
+                 SELECT n FROM s",
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!((r.rows.len(), r.total_rows), (1000, 200_000), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_statement_without_rows_reports_affected() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        d.run(&ch("q"), "DROP TABLE IF EXISTS q_aff", 1000)
+            .await
+            .unwrap();
+        d.run(&ch("q"), "CREATE TABLE q_aff (n INT)", 1000)
+            .await
+            .unwrap();
+        let r = d
+            .run(&ch("q"), "INSERT INTO q_aff VALUES (1), (2)", 1000)
+            .await
+            .unwrap();
+        assert_eq!((r.columns.len(), r.affected), (0, Some(2)), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_channel_keeps_transaction_state() {
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS q_tx; CREATE TABLE q_tx (id INT PRIMARY KEY)",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        d.run(&ch("q"), "START TRANSACTION", 1000).await.unwrap();
+        d.run(&ch("q"), "INSERT INTO q_tx VALUES (1)", 1000)
+            .await
+            .unwrap();
+        let page = d.page(&by_id(edit_table("q_tx"), 10)).await.unwrap();
+        assert!(
+            page.rows.is_empty(),
+            "{server} : la navigation ne voit pas la transaction"
+        );
+        let count = "SELECT COUNT(*) FROM q_tx";
+        assert_eq!(
+            first_cell(&d, &ch("q"), count).await,
+            Value::Int(1),
+            "{server}"
+        );
+        d.run(&ch("q"), "ROLLBACK", 1000).await.unwrap();
+        assert_eq!(
+            first_cell(&d, &ch("autre"), count).await,
+            Value::Int(0),
+            "{server}"
+        );
+        assert_eq!(
+            first_cell(&d, &ch("q"), count).await,
+            Value::Int(0),
+            "{server}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_channel_uses_its_database_once() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let mut c = ch("q");
+        c.database = Some("meridian".into());
+        let db = "SELECT DATABASE()";
+        assert_eq!(
+            first_cell(&d, &c, db).await,
+            Value::Text("meridian".into()),
+            "{server}"
+        );
+        // `information_schema` : lisible par tout utilisateur (pas de droit sur `mysql`).
+        d.run(&c, "USE information_schema", 1000).await.unwrap();
+        // Pas de `USE` forcé à nouveau : le choix fait dans le canal reste.
+        assert_eq!(
+            first_cell(&d, &c, db).await,
+            Value::Text("information_schema".into()),
+            "{server}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_cancel_interrupts_and_channel_survives() {
+    for (_, cfg, pw) in servers() {
+        common::cancel_scenario(
+            std::sync::Arc::new(driver(&cfg, &pw).await),
+            "SELECT SLEEP(30)",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_cancel_without_running_statement_is_noop() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        d.cancel("absent").await.unwrap();
+        d.run(&ch("q"), "SELECT 1", 1000).await.unwrap();
+        d.cancel("q").await.unwrap();
+        // Un `SLEEP` qui renvoie 0 n'a pas été interrompu.
+        assert_eq!(
+            first_cell(&d, &ch("q"), "SELECT SLEEP(0.3)").await,
+            Value::Int(0),
+            "{server}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_close_channel_interrupts_running_statement() {
+    for (server, cfg, pw) in servers() {
+        let d = std::sync::Arc::new(driver(&cfg, &pw).await);
+        let running = tokio::spawn({
+            let d = std::sync::Arc::clone(&d);
+            async move { d.run(&ch("q"), "SELECT SLEEP(30)", 1000).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        d.close_channel("q").await;
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), running)
+            .await
+            .expect("run doit s'arrêter après close_channel")
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(CoreError::Cancelled)),
+            "{server} : {outcome:?}"
+        );
+        // Un canal fermé est rouvert au prochain run.
+        assert_eq!(
+            first_cell(&d, &ch("q"), "SELECT 1").await,
+            Value::Int(1),
+            "{server}"
+        );
+        d.close_channel("absent").await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_dropped_channel_connection_is_reopened() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let id = first_cell(&d, &ch("q"), "SELECT CONNECTION_ID()").await;
+        let Value::Int(id) = id else {
+            panic!("{server} : identifiant inattendu {id:?}")
+        };
+        // Simule un `wait_timeout` : le serveur coupe la connexion du canal.
+        d.run(&ch("autre"), &format!("KILL {id}"), 1000)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            first_cell(&d, &ch("q"), "SELECT 1").await,
+            Value::Int(1),
             "{server}"
         );
     }

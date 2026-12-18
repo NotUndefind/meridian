@@ -3,7 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
+use meridian_core::driver::postgres::PostgresDriver;
+use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
+use meridian_core::model::{QueryChannel, Value};
 use meridian_core::ssh::{open_tunnel, trust_host_key, HostKeyFiles};
 use meridian_core::store::{ConnectionConfig, SshAuth, SshConfig};
 use meridian_core::url::parse_connection_url;
@@ -112,4 +115,41 @@ pub async fn mysql_batch(cfg: (ConnectionConfig, Option<String>), sql: &str) {
         conn.query_drop(stmt).await.unwrap();
     }
     conn.disconnect().await.unwrap();
+}
+
+fn channel(id: &str) -> QueryChannel {
+    QueryChannel {
+        id: id.into(),
+        database: None,
+    }
+}
+
+/// Lance `pg_sleep(30)` sur le canal « q », l'annule après 300 ms, puis vérifie
+/// l'erreur, le délai et que le canal sert encore.
+pub async fn pg_cancel_scenario(d: std::sync::Arc<PostgresDriver>) {
+    cancel_scenario(d, "SELECT pg_sleep(30)").await;
+}
+
+/// Lance `sleep_sql` (une attente de 30 s) sur le canal « q », l'annule après
+/// 300 ms, puis vérifie l'erreur, le délai et que le canal sert encore.
+pub async fn cancel_scenario<D: Driver + 'static>(d: std::sync::Arc<D>, sleep_sql: &'static str) {
+    let running = tokio::spawn({
+        let d = std::sync::Arc::clone(&d);
+        async move { d.run(&channel("q"), sleep_sql, 1000).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    d.cancel("q").await.unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), running)
+        .await
+        .expect("run doit s'arrêter après cancel")
+        .unwrap();
+    assert!(matches!(outcome, Err(CoreError::Cancelled)), "{outcome:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    let r = d.run(&channel("q"), "SELECT 1", 1000).await.unwrap();
+    assert_eq!(r.rows[0][0], Value::Int(1));
 }

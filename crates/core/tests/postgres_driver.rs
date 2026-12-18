@@ -7,8 +7,8 @@ use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, RowCount, Sort,
-    TableRef, Value,
+    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, QueryChannel,
+    RowCount, Sort, TableRef, Value,
 };
 use meridian_core::store::SslMode;
 use serde_json::json;
@@ -51,11 +51,11 @@ async fn objects_lists_user_schemas_only() {
     let objs = driver().await.objects("meridian").await.unwrap();
     let schemas: Vec<_> = objs.iter().map(|s| s.schema.clone().unwrap()).collect();
     assert_eq!(schemas, ["billing", "public"]);
-    // Les tables `edit_*` sont créées par les tests d'écriture.
+    // Les tables `edit_*` et `q_*` sont créées par les tests d'écriture.
     let public: Vec<_> = objs[1]
         .objects
         .iter()
-        .filter(|o| !o.name.starts_with("edit_"))
+        .filter(|o| !o.name.starts_with("edit_") && !o.name.starts_with("q_"))
         .map(|o| (o.name.as_str(), o.kind))
         .collect();
     assert_eq!(
@@ -655,4 +655,223 @@ async fn pg_column_kinds_and_enum_values() {
     assert_eq!(filtered_ids(&d, vec![at]).await, [Value::Int(1)]);
     q.filters = vec![filter("ok", FilterOp::Eq, "0")];
     assert_eq!(column_of(&d.page(&q).await.unwrap(), "id"), [Value::Int(2)]);
+}
+
+fn ch(id: &str) -> QueryChannel {
+    QueryChannel {
+        id: id.into(),
+        database: None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_run_returns_typed_rows() {
+    let _g = BACKENDS.read().await;
+    let r = driver()
+        .await
+        .run(
+            &ch("q"),
+            "SELECT 1::int8 AS a, 'x'::text AS b, NULL::int AS c, '{\"k\":1}'::jsonb AS d",
+            1000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.rows[0],
+        vec![
+            Value::Int(1),
+            Value::Text("x".into()),
+            Value::Null,
+            Value::Json(json!({"k":1}))
+        ]
+    );
+    assert_eq!(r.columns[0].type_name, "int8");
+    assert_eq!(r.columns[3].kind, ColumnKind::Json);
+    assert!(r.columns.iter().all(|c| !c.editable));
+    assert_eq!((r.total_rows, r.affected), (1, None));
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_result_is_capped_and_counted() {
+    let _g = BACKENDS.read().await;
+    let r = driver()
+        .await
+        .run(&ch("q"), "SELECT g FROM generate_series(1, 300000) g", 1000)
+        .await
+        .unwrap();
+    assert_eq!((r.rows.len(), r.total_rows), (1000, 300_000));
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_bytea_in_result() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let r = d
+        .run(&ch("q"), "SELECT '\\x0102ff'::bytea", 1000)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.rows[0][0],
+        Value::Bytes {
+            len: 3,
+            preview_hex: "0102ff".into()
+        }
+    );
+    // Aperçu limité aux 32 premiers octets ; `len` compte tout.
+    let r = d
+        .run(&ch("q"), "SELECT decode(repeat('ab', 40), 'hex')", 1000)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.rows[0][0],
+        Value::Bytes {
+            len: 40,
+            preview_hex: "ab".repeat(32)
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_statement_without_rows_reports_affected() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    d.run(&ch("q"), "DROP TABLE IF EXISTS q_aff", 1000)
+        .await
+        .unwrap();
+    d.run(&ch("q"), "CREATE TABLE q_aff(n int)", 1000)
+        .await
+        .unwrap();
+    let r = d
+        .run(&ch("q"), "INSERT INTO q_aff VALUES (1),(2)", 1000)
+        .await
+        .unwrap();
+    assert_eq!((r.columns.len(), r.affected), (0, Some(2)));
+}
+
+async fn count_on(d: &PostgresDriver, channel: &str, sql: &str) -> Value {
+    d.run(&ch(channel), sql, 1000).await.unwrap().rows[0][0].clone()
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_channel_keeps_transaction_state() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    common::pg_batch("DROP TABLE IF EXISTS q_tx; CREATE TABLE q_tx(id int PRIMARY KEY)").await;
+    d.run(&ch("q"), "BEGIN", 1000).await.unwrap();
+    d.run(&ch("q"), "INSERT INTO q_tx VALUES (1)", 1000)
+        .await
+        .unwrap();
+    let page = d.page(&by_id(table("public", "q_tx"))).await.unwrap();
+    assert!(
+        page.rows.is_empty(),
+        "la navigation ne voit pas la transaction"
+    );
+    let count = "SELECT count(*) FROM q_tx";
+    assert_eq!(count_on(&d, "q", count).await, Value::Int(1));
+    assert_eq!(count_on(&d, "autre", count).await, Value::Int(0));
+    d.run(&ch("q"), "ROLLBACK", 1000).await.unwrap();
+    assert_eq!(count_on(&d, "autre", count).await, Value::Int(0));
+    assert_eq!(count_on(&d, "q", count).await, Value::Int(0));
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_cancel_interrupts_and_channel_survives() {
+    let _g = BACKENDS.read().await;
+    common::pg_cancel_scenario(std::sync::Arc::new(driver().await)).await;
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_cancel_over_ssl_interrupts_and_channel_survives() {
+    let _g = BACKENDS.read().await;
+    let (mut cfg, pw) = common::pg_config();
+    cfg.ssl = SslMode::NoVerify;
+    let d = PostgresDriver::connect(&cfg, pw, None).await.unwrap();
+    common::pg_cancel_scenario(std::sync::Arc::new(d)).await;
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_cancel_without_running_statement_is_noop() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    d.cancel("absent").await.unwrap();
+    d.run(&ch("q"), "SELECT 1", 1000).await.unwrap();
+    d.cancel("q").await.unwrap();
+    let r = d.run(&ch("q"), "SELECT 2", 1000).await.unwrap();
+    assert_eq!(r.rows[0][0], Value::Int(2));
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_close_channel_interrupts_running_statement() {
+    let _g = BACKENDS.read().await;
+    let d = std::sync::Arc::new(driver().await);
+    let running = tokio::spawn({
+        let d = std::sync::Arc::clone(&d);
+        async move { d.run(&ch("q"), "SELECT pg_sleep(30)", 1000).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.close_channel("q").await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("run doit s'arrêter après close_channel")
+        .unwrap();
+    assert!(matches!(outcome, Err(CoreError::Cancelled)), "{outcome:?}");
+    // Un canal fermé est rouvert au prochain run.
+    let r = d.run(&ch("q"), "SELECT 1", 1000).await.unwrap();
+    assert_eq!(r.rows[0][0], Value::Int(1));
+    d.close_channel("absent").await;
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_channel_uses_its_database() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let mut c = ch("q");
+    c.database = Some("postgres".into());
+    let r = d.run(&c, "SELECT current_database()", 1000).await.unwrap();
+    assert_eq!(r.rows[0][0], Value::Text("postgres".into()));
+    // Même canal, autre base : la connexion est rouverte.
+    let r = d
+        .run(&ch("q"), "SELECT current_database()", 1000)
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][0], Value::Text("meridian".into()));
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_unpreparable_statement_still_runs() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let r = d.run(&ch("q"), "SHOW server_version", 1000).await.unwrap();
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.columns[0].name, "server_version");
+    d.run(&ch("q"), "VACUUM", 1000).await.unwrap();
+    // Plusieurs commandes : `prepare` échoue, le dernier jeu de lignes est gardé.
+    let r = d
+        .run(&ch("q"), "SELECT 1 AS a; SELECT 'x' AS b", 1000)
+        .await
+        .unwrap();
+    assert_eq!(r.columns.len(), 1);
+    assert_eq!(r.columns[0].name, "b");
+    assert_eq!(
+        r.rows,
+        [[Value::Unknown {
+            type_name: "unknown".into(),
+            text: "x".into()
+        }]]
+    );
+    match d.run(&ch("q"), "SELEC 1", 1000).await {
+        Err(CoreError::Query(m)) => assert!(m.contains("syntax"), "{m}"),
+        other => panic!("attendu Query, obtenu {other:?}"),
+    }
 }

@@ -1,16 +1,17 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Batch, Connection, ErrorCode, InterruptHandle, OpenFlags, Statement};
 
 use super::{row_gone_error, Driver};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount,
-    SchemaObjects, TableRef, Value,
+    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, QueryChannel,
+    QueryResult, RowCount, SchemaObjects, TableRef, Value,
 };
 use crate::sql::{build_change, count_rows, select_page, Dialect, Sqlite};
 
@@ -18,7 +19,18 @@ const PREVIEW_BYTES: usize = 32;
 /// Attente maximale quand une autre application verrouille la base.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Connexion dédiée à un onglet de requête.
+struct SqliteChannel {
+    conn: Arc<Mutex<Connection>>,
+    /// Pris à l'ouverture : `cancel` l'appelle sans verrouiller `conn`, que
+    /// l'instruction en cours tient.
+    interrupt: InterruptHandle,
+}
+
 pub struct SqliteDriver {
+    path: PathBuf,
+    busy_timeout: Duration,
+    channels: Mutex<HashMap<String, Arc<SqliteChannel>>>,
     conn: Arc<Mutex<Connection>>,
     /// Connexion en lecture seule réservée à `count` : un COUNT(*) lent ne
     /// bloque pas l'affichage de la première page.
@@ -46,6 +58,9 @@ impl SqliteDriver {
             .busy_timeout(busy_timeout)
             .map_err(|e| open_err(path, e))?;
         Ok(SqliteDriver {
+            path: path.to_path_buf(),
+            busy_timeout,
+            channels: Mutex::new(HashMap::new()),
             conn: Arc::new(Mutex::new(conn)),
             count_conn: Arc::new(Mutex::new(count_conn)),
         })
@@ -54,6 +69,38 @@ impl SqliteDriver {
     /// Connexion utilisée par `count`.
     fn count_conn(&self) -> &Arc<Mutex<Connection>> {
         &self.count_conn
+    }
+
+    /// Canal existant, ou nouvelle connexion lecture/écriture ouverte pour lui.
+    async fn channel(&self, id: &str) -> Result<Arc<SqliteChannel>> {
+        if let Some(ch) = self.lock_channels().get(id) {
+            return Ok(Arc::clone(ch));
+        }
+        let (path, busy_timeout) = (self.path.clone(), self.busy_timeout);
+        let opened = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|e| open_err(&path, e))?;
+            conn.busy_timeout(busy_timeout)
+                .map_err(|e| open_err(&path, e))?;
+            let interrupt = conn.get_interrupt_handle();
+            Ok::<_, CoreError>(SqliteChannel {
+                conn: Arc::new(Mutex::new(conn)),
+                interrupt,
+            })
+        })
+        .await
+        .map_err(|e| CoreError::Query(format!("Tâche SQLite interrompue : {e}")))??;
+        // Deux `run` simultanés sur un même canal neuf : le premier inséré gagne.
+        let mut channels = self.lock_channels();
+        Ok(Arc::clone(
+            channels
+                .entry(id.to_string())
+                .or_insert_with(|| Arc::new(opened)),
+        ))
+    }
+
+    fn lock_channels(&self) -> MutexGuard<'_, HashMap<String, Arc<SqliteChannel>>> {
+        self.channels.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Exécute `f` sur la connexion principale, hors du runtime async.
@@ -257,6 +304,123 @@ impl Driver for SqliteDriver {
             tx.commit().map_err(query_err)
         })
         .await
+    }
+
+    async fn run(&self, ch: &QueryChannel, sql: &str, max_rows: u32) -> Result<QueryResult> {
+        let channel = self.channel(&ch.id).await?;
+        let sql = sql.to_string();
+        run_blocking(&channel.conn, move |conn| {
+            let mut stmt = prepare_single(conn, &sql)?;
+            let columns: Vec<Column> = stmt
+                .columns()
+                .iter()
+                .map(|c| {
+                    let type_name = c.decl_type().unwrap_or("").to_string();
+                    Column {
+                        name: c.name().to_string(),
+                        editable: false,
+                        kind: sqlite_kind(&type_name.to_lowercase()),
+                        enum_values: vec![],
+                        type_name,
+                    }
+                })
+                .collect();
+            let started = Instant::now();
+            if columns.is_empty() {
+                // `total_changes` plutôt que `changes()` : ce dernier garde la
+                // valeur de l'instruction précédente après un CREATE TABLE.
+                let before = conn.total_changes();
+                stmt.execute([]).map_err(run_err)?;
+                return Ok(QueryResult {
+                    columns,
+                    rows: vec![],
+                    total_rows: 0,
+                    affected: Some(conn.total_changes() - before),
+                    elapsed_ms: elapsed_ms(started),
+                });
+            }
+            let types: Vec<String> = columns.iter().map(|c| c.type_name.to_lowercase()).collect();
+            let keep = max_rows as usize;
+            let (mut rows, mut total_rows) = (Vec::new(), 0u64);
+            let mut cursor = stmt.query([]).map_err(run_err)?;
+            while let Some(row) = cursor.next().map_err(run_err)? {
+                total_rows += 1;
+                if rows.len() < keep {
+                    let cells = types
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| row.get_ref(i).map(|v| convert(v, t)).map_err(run_err))
+                        .collect::<Result<Vec<_>>>()?;
+                    rows.push(cells);
+                }
+            }
+            Ok(QueryResult {
+                columns,
+                rows,
+                total_rows,
+                affected: None,
+                elapsed_ms: elapsed_ms(started),
+            })
+        })
+        .await
+    }
+
+    async fn cancel(&self, channel_id: &str) -> Result<()> {
+        let channel = self.lock_channels().get(channel_id).cloned();
+        if let Some(channel) = channel {
+            channel.interrupt.interrupt();
+        }
+        Ok(())
+    }
+
+    async fn close_channel(&self, channel_id: &str) {
+        // Retiré avant d'interrompre : une instruction en cours s'arrête au lieu
+        // de garder son thread et ses verrous SQLite après la fermeture de l'onglet.
+        let channel = self.lock_channels().remove(channel_id);
+        if let Some(channel) = channel {
+            channel.interrupt.interrupt();
+        }
+    }
+
+    async fn close_all_channels(&self) {
+        let channels: Vec<_> = self.lock_channels().drain().map(|(_, c)| c).collect();
+        for channel in channels {
+            channel.interrupt.interrupt();
+        }
+    }
+}
+
+/// Prépare la seule instruction de `sql`. `prepare` ne compile que la première
+/// et ignorerait la suite sans rien dire : une suite qui n'est pas faite que de
+/// blancs ou de commentaires est refusée, sans rien exécuter.
+fn prepare_single<'conn>(conn: &'conn Connection, sql: &str) -> Result<Statement<'conn>> {
+    let mut batch = Batch::new(conn, sql);
+    let stmt = match batch.next().map_err(run_err)? {
+        Some(stmt) => stmt,
+        // Rien que des commentaires : comportement de `prepare`.
+        None => return conn.prepare(sql).map_err(run_err),
+    };
+    match batch.next() {
+        Ok(None) => Ok(stmt),
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
+            Err(CoreError::Cancelled)
+        }
+        _ => Err(CoreError::Query(
+            "Une seule instruction à la fois : le texte contient plusieurs instructions.".into(),
+        )),
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Comme `query_err`, mais une interruption devient `CoreError::Cancelled`.
+fn run_err(e: rusqlite::Error) -> CoreError {
+    if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) {
+        CoreError::Cancelled
+    } else {
+        query_err(e)
     }
 }
 

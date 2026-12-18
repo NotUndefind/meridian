@@ -2,19 +2,22 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::BytesMut;
+use futures_util::{pin_mut, StreamExt};
+use postgres_native_tls::MakeTlsConnector;
 use tokio::sync::Mutex;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{to_sql_checked, Format, IsNull, Kind, ToSql, Type};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{CancelToken, Client, NoTls, SimpleQueryMessage, SimpleQueryRow};
 
 use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount,
-    SchemaObjects, TableRef, Value,
+    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, QueryChannel,
+    QueryResult, RowCount, SchemaObjects, TableRef, Value,
 };
 use crate::sql::{
     build_change, count_rows, qualified_table, select_page_projected, Built, Dialect, Postgres,
@@ -29,6 +32,8 @@ const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Au-delà de ce nombre de lignes estimé, `count` renvoie l'estimation du moteur.
 const ESTIMATE_THRESHOLD: f64 = 1_000_000.0;
+/// Octets montrés dans l'aperçu d'un `bytea` d'un résultat SQL.
+const RESULT_PREVIEW_BYTES: usize = 32;
 
 pub struct PostgresDriver {
     /// Paramètres de connexion, sans la base (choisie à chaque client).
@@ -41,6 +46,18 @@ pub struct PostgresDriver {
     clients: Pool<Client>,
     /// Tenu pendant tout `apply` : une seule transaction à la fois sur les clients `Write`.
     write_lock: Mutex<()>,
+    /// Connexions des onglets de requête, hors de `clients`.
+    channels: std::sync::Mutex<HashMap<String, Arc<PgChannel>>>,
+}
+
+/// Connexion dédiée à un onglet de requête : sa session (transaction, `SET`…)
+/// persiste d'une instruction à l'autre.
+struct PgChannel {
+    database: String,
+    /// Tenu pendant tout `run` : une instruction à la fois par canal.
+    client: Mutex<Client>,
+    /// Pris à l'ouverture : `cancel` l'utilise sans verrouiller `client`.
+    cancel: CancelToken,
 }
 
 /// Usage d'un client : `count` a le sien, pour qu'un `COUNT(*)` lent ne bloque
@@ -131,6 +148,7 @@ impl PostgresDriver {
             initial_db: initial_db.clone(),
             clients: Pool::default(),
             write_lock: Mutex::new(()),
+            channels: std::sync::Mutex::new(HashMap::new()),
         };
         driver.client(&initial_db, Purpose::Browse).await?;
         Ok(driver)
@@ -186,6 +204,43 @@ impl PostgresDriver {
             .await
             .map_err(conn_err)?;
         Ok(client)
+    }
+
+    fn lock_channels(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<PgChannel>>> {
+        self.channels.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Canal `ch`, ouvert au premier appel ; rouvert si sa base a changé ou
+    /// si sa connexion est fermée.
+    async fn channel(&self, ch: &QueryChannel) -> Result<Arc<PgChannel>> {
+        let db = ch.database.as_deref().unwrap_or(&self.initial_db);
+        let existing = self.lock_channels().get(&ch.id).cloned();
+        if let Some(c) = existing {
+            if c.database == db && !c.client.lock().await.is_closed() {
+                return Ok(c);
+            }
+        }
+        let client = self.open(db).await?;
+        let channel = Arc::new(PgChannel {
+            database: db.to_string(),
+            cancel: client.cancel_token(),
+            client: Mutex::new(client),
+        });
+        self.lock_channels()
+            .insert(ch.id.clone(), Arc::clone(&channel));
+        Ok(channel)
+    }
+
+    /// Demande au serveur d'interrompre l'instruction en cours de `channel`
+    /// (nouvelle connexion, comme l'exige le protocole).
+    async fn cancel_running(&self, channel: &PgChannel) -> Result<()> {
+        let sent = if self.ssl != SslMode::Off {
+            let tls = MakeTlsConnector::new(tls_connector(self.ssl)?);
+            channel.cancel.cancel_query(tls).await
+        } else {
+            channel.cancel.cancel_query(NoTls).await
+        };
+        sent.map_err(|e| connection_err(&self.address, e))
     }
 }
 
@@ -324,6 +379,15 @@ fn connection_err(address: &str, e: tokio_postgres::Error) -> CoreError {
 
 fn query_err(e: tokio_postgres::Error) -> CoreError {
     CoreError::Query(server_message(&e))
+}
+
+/// Comme [`query_err`], mais une instruction annulée devient `CoreError::Cancelled`.
+fn run_err(e: tokio_postgres::Error) -> CoreError {
+    if e.code() == Some(&SqlState::QUERY_CANCELED) {
+        CoreError::Cancelled
+    } else {
+        query_err(e)
+    }
 }
 
 #[async_trait]
@@ -519,6 +583,96 @@ impl Driver for PostgresDriver {
         result
     }
 
+    async fn run(&self, ch: &QueryChannel, sql: &str, max_rows: u32) -> Result<QueryResult> {
+        let channel = self.channel(ch).await?;
+        let client = channel.client.lock().await;
+        // `prepare` donne les types des colonnes ; une instruction qui ne se
+        // prépare pas (plusieurs commandes…) s'exécute quand même, types inconnus.
+        let prepared = match client.prepare(sql).await {
+            Ok(stmt) => Some(stmt),
+            // Annulée pendant la préparation : on n'exécute pas.
+            Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => {
+                return Err(CoreError::Cancelled)
+            }
+            Err(_) => None,
+        };
+        let prepared_columns = prepared.as_ref().map_or(&[][..], |s| s.columns());
+        let mut types: Vec<Type> = prepared_columns.iter().map(|c| c.type_().clone()).collect();
+        let mut columns: Vec<Column> = prepared_columns
+            .iter()
+            .map(|c| result_column(c.name(), c.type_()))
+            .collect();
+        let started = Instant::now();
+        let stream = client.simple_query_raw(sql).await.map_err(run_err)?;
+        pin_mut!(stream);
+        let keep = max_rows as usize;
+        let (mut rows, mut total_rows, mut affected) = (Vec::new(), 0u64, None);
+        while let Some(msg) = stream.next().await {
+            match msg.map_err(run_err)? {
+                // Sans `prepare`, chaque jeu de lignes remplace le précédent :
+                // on garde le dernier.
+                SimpleQueryMessage::RowDescription(desc) if prepared.is_none() => {
+                    types = vec![Type::UNKNOWN; desc.len()];
+                    columns = desc
+                        .iter()
+                        .map(|c| result_column(c.name(), &Type::UNKNOWN))
+                        .collect();
+                    rows.clear();
+                    total_rows = 0;
+                }
+                SimpleQueryMessage::Row(row) => {
+                    total_rows += 1;
+                    if rows.len() < keep {
+                        rows.push(result_row(&row, &types)?);
+                    }
+                }
+                SimpleQueryMessage::CommandComplete(n) if columns.is_empty() => {
+                    affected = Some(n);
+                }
+                _ => {}
+            }
+        }
+        Ok(QueryResult {
+            columns,
+            rows,
+            total_rows,
+            affected,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+
+    async fn cancel(&self, channel_id: &str) -> Result<()> {
+        let channel = self.lock_channels().get(channel_id).cloned();
+        match channel {
+            // `client` libre : rien ne tourne. Ne rien envoyer, sinon la demande
+            // pourrait interrompre la prochaine instruction du canal.
+            Some(c) if c.client.try_lock().is_err() => self.cancel_running(&c).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn close_channel(&self, channel_id: &str) {
+        // Retiré puis interrompu : une instruction en cours s'arrête et libère
+        // la connexion, au lieu de la garder après la fermeture de l'onglet.
+        let channel = self.lock_channels().remove(channel_id);
+        if let Some(c) = channel {
+            if c.client.try_lock().is_err() {
+                // Échec ignoré : la connexion est fermée quand `run` se termine.
+                let _ = self.cancel_running(&c).await;
+            }
+        }
+    }
+
+    async fn close_all_channels(&self) {
+        let channels: Vec<_> = self.lock_channels().drain().map(|(_, c)| c).collect();
+        for c in channels {
+            if c.client.try_lock().is_err() {
+                // Échec ignoré, comme dans `close_channel`.
+                let _ = self.cancel_running(&c).await;
+            }
+        }
+    }
+
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
         let client = self.client_for(t, Purpose::Count).await?;
         if filters.is_empty() {
@@ -565,6 +719,47 @@ async fn run_changes(client: &Client, changes: &[Change], built: &[Built]) -> Re
         }
     }
     Ok(())
+}
+
+/// Colonne d'un résultat SQL : jamais modifiable.
+fn result_column(name: &str, ty: &Type) -> Column {
+    Column {
+        name: name.to_string(),
+        type_name: type_name(ty),
+        editable: false,
+        kind: column_kind(ty),
+        enum_values: enum_values(ty),
+    }
+}
+
+/// Convertit une ligne reçue au format texte ; `types` donne le type de chaque colonne.
+fn result_row(row: &SimpleQueryRow, types: &[Type]) -> Result<Vec<Value>> {
+    types
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| {
+            let text = row.try_get(i).map_err(query_err)?;
+            Ok(match text {
+                None => Value::Null,
+                Some(t) if is_bytea(ty) => bytea_value(t),
+                Some(t) => pg_text_to_value(ty, t),
+            })
+        })
+        .collect()
+}
+
+/// `bytea` au format `\x…` : longueur en octets et aperçu des premiers octets.
+fn bytea_value(text: &str) -> Value {
+    match text.strip_prefix("\\x") {
+        Some(hex) => Value::Bytes {
+            len: hex.len() / 2,
+            preview_hex: hex[..hex.len().min(RESULT_PREVIEW_BYTES * 2)].to_string(),
+        },
+        None => Value::Unknown {
+            type_name: "bytea".into(),
+            text: text.to_string(),
+        },
+    }
 }
 
 /// Modifiable si le type de base n'est ni binaire ni un tableau et que
@@ -1026,6 +1221,18 @@ mod tests {
     fn tls_connector_builds_for_each_mode() {
         assert!(tls_connector(SslMode::Verify).is_ok());
         assert!(tls_connector(SslMode::NoVerify).is_ok());
+    }
+
+    #[test]
+    fn bytea_preview_keeps_32_bytes() {
+        assert_eq!(
+            bytea_value(&format!("\\x{}", "ab".repeat(40))),
+            Value::Bytes {
+                len: 40,
+                preview_hex: "ab".repeat(32)
+            }
+        );
+        assert!(matches!(bytea_value("abc"), Value::Unknown { .. }));
     }
 
     #[test]

@@ -30,6 +30,10 @@ pub fn run() {
             commands::count_rows,
             commands::primary_key,
             commands::apply_changes,
+            commands::split_sql,
+            commands::run_statement,
+            commands::cancel_query,
+            commands::close_query_channel,
         ])
         .run(tauri::generate_context!())
         .expect("erreur au lancement de Meridian");

@@ -55,7 +55,12 @@ impl SessionManager {
     }
 
     /// Ferme une session (et son tunnel) ; sans effet si elle n'existe pas.
+    /// Les instructions en cours sont interrompues avant : sinon elles
+    /// continueraient sur une connexion que plus rien ne peut atteindre.
     pub async fn close(&self, session_id: &str) {
+        if let Ok(driver) = self.driver(session_id).await {
+            driver.close_all_channels().await;
+        }
         self.sessions.write().await.remove(session_id);
     }
 }

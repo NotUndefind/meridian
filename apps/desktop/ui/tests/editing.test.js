@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   changesLabel, statusText, savedText, discardText, displayRow, tableRect, rowsInRect,
   readOnlyReason, draftDisplay, editorText, editorChanged, needsTextarea, sameColumns, shortcut, gridKey, isTextField, saveDraft, guardDraft,
+  queryCloseNeedsConfirm, disconnectNeedsConfirm,
 } from '../js/editing.js';
 import { createDraft } from '../js/draft-model.js';
 
@@ -77,6 +78,7 @@ test('readOnlyReason', () => {
   const d = createDraft({ columns, primaryKey: ['id'] });
   const ro = createDraft({ columns, primaryKey: [] });
   assert.equal(readOnlyReason({ kind: 'view', draft: ro, col: 1, value: T('a') }), 'Lecture seule : vue');
+  assert.equal(readOnlyReason({ kind: 'result', draft: null, col: 1, value: T('a') }), 'Lecture seule : résultat de requête');
   assert.equal(readOnlyReason({ kind: 'table', draft: ro, col: 1, value: T('a') }), 'Lecture seule : table sans clé primaire');
   assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 3, value: T('x') }), 'Type non éditable');
   assert.equal(readOnlyReason({ kind: 'table', draft: d, col: 1, value: { t: 'Bytes', v: { len: 1 } } }), 'Type non éditable');
@@ -111,6 +113,8 @@ test('shortcut : ⌘S, ⌘Z, ⌘W, ⌘F seulement sans autre modificateur', () =
   assert.equal(shortcut(key('z', { metaKey: true, shiftKey: true })), null);
   assert.equal(shortcut(key('w', { metaKey: true })), 'close');
   assert.equal(shortcut(key('f', { metaKey: true })), 'find');
+  assert.equal(shortcut(key('t', { metaKey: true })), 'newQuery');
+  assert.equal(shortcut(key('t', { metaKey: true, shiftKey: true })), null);
   assert.equal(shortcut(key('s')), null);
   assert.equal(shortcut(key('s', { metaKey: true, altKey: true })), null);
 });
@@ -217,4 +221,18 @@ test('mouseAction : clic simple, ⇧-clic, double-clic', async () => {
   assert.equal(mouseAction({ detail: 3, shiftKey: false }), 'edit');
   assert.equal(mouseAction({ detail: 2, shiftKey: true }), 'extend');
   assert.equal(mouseAction({ shiftKey: false }), 'select');
+});
+
+test('queryCloseNeedsConfirm : texte non vide seulement', () => {
+  assert.equal(queryCloseNeedsConfirm(''), false);
+  assert.equal(queryCloseNeedsConfirm('  \n\t '), false);
+  assert.equal(queryCloseNeedsConfirm(' SELECT 1 '), true);
+});
+
+test('disconnectNeedsConfirm : au moins un onglet de requête non vide', () => {
+  const q = (text) => ({ kind: 'query', text: () => text });
+  const grid = { kind: 'table', draft: null };
+  assert.equal(disconnectNeedsConfirm([]), false);
+  assert.equal(disconnectNeedsConfirm([grid, q(''), q('  \n')]), false);
+  assert.equal(disconnectNeedsConfirm([grid, q(''), q(' SELECT 1 ')]), true);
 });
