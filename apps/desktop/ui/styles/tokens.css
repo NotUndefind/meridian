@@ -8,7 +8,7 @@
   /* Typo */
   --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
---font-serif: ui-serif, "New York", "Iowan Old Style", "Palatino", Georgia, serif;
+  --font-serif: ui-serif, "New York", "Iowan Old Style", "Palatino", Georgia, serif;
   --fs-xs: 11px;
   --fs-sm: 12px;
   --fs-md: 13px;
