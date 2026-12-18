@@ -11,8 +11,8 @@ pub use connect::{connect, Connected, Credentials};
 
 use async_trait::async_trait;
 
-use crate::error::Result;
-use crate::model::{Page, PageQuery, RowCount, SchemaObjects, TableRef};
+use crate::error::{CoreError, Result};
+use crate::model::{Change, Filter, Page, PageQuery, RowCount, SchemaObjects, TableRef};
 use crate::sql::Dialect;
 
 /// Accès à un moteur de base de données, indépendant du moteur.
@@ -22,5 +22,18 @@ pub trait Driver: Send + Sync {
     async fn databases(&self) -> Result<Vec<String>>;
     async fn objects(&self, database: &str) -> Result<Vec<SchemaObjects>>;
     async fn page(&self, q: &PageQuery) -> Result<Page>;
-    async fn count(&self, t: &TableRef) -> Result<RowCount>;
+    async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount>;
+    /// Colonnes de la clé primaire, dans l'ordre ; vide pour une vue ou une table sans clé.
+    async fn primary_key(&self, t: &TableRef) -> Result<Vec<String>>;
+    /// Applique `changes` dans l'ordre, en une transaction. Update/Delete doivent
+    /// toucher exactement 1 ligne, sinon rollback et `CoreError::Query`.
+    async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()>;
+}
+
+/// Message commun quand une ligne visée n'est pas trouvée.
+pub fn row_gone_error(index: usize) -> CoreError {
+    CoreError::Query(format!(
+        "La ligne n° {} du lot n'existe plus ou a changé : rien n'a été enregistré.",
+        index + 1
+    ))
 }

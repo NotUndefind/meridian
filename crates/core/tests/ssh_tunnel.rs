@@ -328,6 +328,7 @@ async fn mysql_session_through_ssh_with_key() {
             }],
             offset: 0,
             limit: 10,
+            filters: vec![],
         })
         .await
         .expect("page");

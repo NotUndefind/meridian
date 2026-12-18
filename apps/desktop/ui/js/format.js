@@ -6,7 +6,7 @@ const numberFormat = new Intl.NumberFormat('fr-FR');
 const truncate = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + '…' : s);
 const plural = (n, word) => `${word}${n > 1 ? 's' : ''}`;
 
-function plain(value) {
+export function plainText(value) {
   switch (value?.t) {
     case undefined: return '';
     case 'Null': return 'NULL';
@@ -14,7 +14,7 @@ function plain(value) {
     case 'Float': return String(value.v);
     case 'Json': return JSON.stringify(value.v);
     case 'Bytes': return `‹${value.v.len} ${plural(value.v.len, 'octet')}›`;
-    case 'Array': return `[${value.v.map(plain).join(', ')}]`;
+    case 'Array': return `[${value.v.map(plainText).join(', ')}]`;
     case 'Unknown': return value.v.text;
     default: return String(value.v); // Int (chaîne), Decimal, Text, Date, Time, Timestamp, Uuid
   }
@@ -24,7 +24,7 @@ const CLASSES = { Null: 'null', Int: 'num', Float: 'num', Decimal: 'num', Bool: 
 
 /** Valeur → { text, cls } ; cls sert au style (NULL en gris italique, nombres alignés à droite…). */
 export function formatCell(value) {
-  return { text: truncate(plain(value)), cls: CLASSES[value?.t] ?? '' };
+  return { text: truncate(plainText(value)), cls: CLASSES[value?.t] ?? '' };
 }
 
 export const formatCount = (n) => numberFormat.format(n);

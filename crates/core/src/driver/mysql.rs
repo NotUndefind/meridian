@@ -1,21 +1,28 @@
 mod value;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts};
+use mysql_async::{
+    Conn, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, TxOpts,
+};
 use tokio::sync::Semaphore;
 
 pub use value::mysql_to_value;
 
-use super::{Driver, SELF_SIGNED_HINT};
+use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Column, DbObject, ObjectKind, Page, PageQuery, RowCount, SchemaObjects, TableRef, Value,
+    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount,
+    SchemaObjects, TableRef, Value,
 };
-use crate::sql::{count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection};
+use crate::sql::{
+    build_change, count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection,
+};
 use crate::store::{ConnectionConfig, SslMode};
 
 const DEFAULT_PORT: u16 = 3306;
@@ -32,6 +39,10 @@ const _: () = assert!(
     "les comptages doivent laisser des connexions"
 );
 const SYSTEM_DATABASES: [&str; 4] = ["information_schema", "performance_schema", "mysql", "sys"];
+/// Mode strict pour la session seulement (jamais au niveau global) : une valeur invalide
+/// échoue et annule le lot au lieu d'être réécrite sans bruit (`'abc'` → 0 dans un INT).
+const STRICT_SQL_MODE: &str =
+    "SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'STRICT_ALL_TABLES')";
 
 /// Driver MySQL / MariaDB. Chaque appel prend sa propre connexion dans le pool :
 /// un `count` lent ne bloque pas l'affichage des pages (les comptages sont limités à `COUNT_SLOTS`).
@@ -43,7 +54,13 @@ pub struct MySqlDriver {
     /// Certificat vérifié : une erreur TLS suggère « SSL sans vérification ».
     verify_tls: bool,
     connect_timeout: Duration,
+    /// Valeurs des colonnes enum par table (base, nom), lues une fois dans
+    /// `information_schema` ; vidé à chaque `objects` (rafraîchissement de la barre latérale).
+    enum_cache: Mutex<HashMap<(Option<String>, String), EnumColumns>>,
 }
+
+/// Colonnes enum d'une table et leurs valeurs.
+type EnumColumns = Vec<(String, Vec<String>)>;
 
 impl MySqlDriver {
     pub async fn connect(
@@ -71,10 +88,41 @@ impl MySqlDriver {
             },
             verify_tls: cfg.ssl == SslMode::Verify,
             connect_timeout,
+            enum_cache: Mutex::default(),
         };
         // Valide les paramètres tout de suite ; le pool gère ensuite les reconnexions.
         drop(driver.conn().await?);
         Ok(driver)
+    }
+
+    /// Renseigne `enum_values` des colonnes `Enum` (cache par table). Échec non
+    /// bloquant et non mis en cache : le filtre retombe alors sur un champ texte.
+    async fn fill_enum_values(&self, conn: &mut Conn, t: &TableRef, columns: &mut [Column]) {
+        let key = (t.database.clone(), t.name.clone());
+        let cache = || {
+            self.enum_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let cached = cache().get(&key).cloned();
+        let found = match cached {
+            Some(found) => found,
+            None => match read_enum_columns(conn, t).await {
+                Some(found) => {
+                    cache().insert(key, found.clone());
+                    found
+                }
+                None => return,
+            },
+        };
+        for (name, values) in found {
+            if let Some(c) = columns
+                .iter_mut()
+                .find(|c| c.kind == ColumnKind::Enum && c.name == name)
+            {
+                c.enum_values = values;
+            }
+        }
     }
 
     /// Connexion du pool ; son ouverture est bornée par `connect_timeout`.
@@ -111,9 +159,11 @@ fn pool_opts(
         .pass(password)
         .db_name(cfg.database.clone())
         .prefer_socket(false)
+        // Une valeur réécrite à l'identique compte comme ligne trouvée (sinon 0 ligne affectée).
+        .client_found_rows(true)
         .ssl_opts(ssl_opts(cfg.ssl, host, via.is_some()))
         // `setup` (et non `init`) : rejoué aussi après la réinitialisation d'une connexion rendue au pool.
-        .setup(vec!["SET NAMES utf8mb4"])
+        .setup(vec!["SET NAMES utf8mb4", STRICT_SQL_MODE])
         .tcp_keepalive(Some(KEEPALIVE_IDLE))
         .pool_opts(PoolOpts::default().with_constraints(constraints))
 }
@@ -151,6 +201,22 @@ fn connection_err(address: &str, verify_tls: bool, e: mysql_async::Error) -> Cor
     }
 }
 
+/// Paramètres positionnels : jamais d'interpolation dans le SQL.
+fn to_params(params: &[Option<String>]) -> Params {
+    if params.is_empty() {
+        return Params::Empty;
+    }
+    Params::Positional(
+        params
+            .iter()
+            .map(|p| match p {
+                Some(s) => mysql_async::Value::Bytes(s.clone().into_bytes()),
+                None => mysql_async::Value::NULL,
+            })
+            .collect(),
+    )
+}
+
 fn query_err(e: mysql_async::Error) -> CoreError {
     match e {
         mysql_async::Error::Server(s) => CoreError::Query(s.message),
@@ -173,6 +239,10 @@ impl Driver for MySqlDriver {
     }
 
     async fn objects(&self, database: &str) -> Result<Vec<SchemaObjects>> {
+        self.enum_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let mut conn = self.conn().await?;
         let rows: Vec<(String, String)> = conn
             .exec(
@@ -213,13 +283,20 @@ impl Driver for MySqlDriver {
             .map_err(query_err)?;
         let table_columns = stmt.columns();
         let binary: Vec<bool> = table_columns.iter().map(value::is_binary).collect();
-        let columns: Vec<Column> = table_columns
+        let mut columns: Vec<Column> = table_columns
             .iter()
             .map(|c| Column {
                 name: c.name_str().into_owned(),
                 type_name: value::type_name(c),
+                editable: !value::is_binary(c) && value::type_name(c) != "vector",
+                kind: value::column_kind(c),
+                enum_values: vec![],
             })
             .collect();
+        if columns.iter().any(|c| c.kind == ColumnKind::Enum) {
+            self.fill_enum_values(&mut conn, &q.table, &mut columns)
+                .await;
+        }
         let projected: Vec<(String, Projection)> = columns
             .iter()
             .zip(&binary)
@@ -234,7 +311,7 @@ impl Driver for MySqlDriver {
             .collect();
         let built = select_page_projected(&MySql, q, &projected);
         let rows: Vec<Row> = conn
-            .exec_iter(built.sql, ())
+            .exec_iter(built.sql.as_str(), to_params(&built.params))
             .await
             .map_err(query_err)?
             .collect_and_drop()
@@ -270,16 +347,65 @@ impl Driver for MySqlDriver {
         })
     }
 
-    async fn count(&self, t: &TableRef) -> Result<RowCount> {
+    async fn primary_key(&self, t: &TableRef) -> Result<Vec<String>> {
+        let mut conn = self.conn().await?;
+        conn.exec(
+            "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
+             WHERE CONSTRAINT_NAME = 'PRIMARY' \
+               AND TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
+             ORDER BY ORDINAL_POSITION",
+            (t.database.as_deref(), t.name.as_str()),
+        )
+        .await
+        .map_err(query_err)
+    }
+
+    async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let built = changes
+            .iter()
+            .map(|c| build_change(&MySql, t, c))
+            .collect::<Result<Vec<_>>>()?;
+        let mut conn = self.conn().await?;
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .await
+            .map_err(query_err)?;
+        let outcome = async {
+            for (i, (change, b)) in changes.iter().zip(&built).enumerate() {
+                tx.exec_drop(b.sql.as_str(), to_params(&b.params))
+                    .await
+                    .map_err(query_err)?;
+                if !matches!(change, Change::Insert { .. }) && tx.affected_rows() != 1 {
+                    return Err(row_gone_error(i));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => tx.commit().await.map_err(query_err),
+            Err(e) => {
+                // Échec du rollback ignoré : l'erreur d'origine est plus utile.
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
         // Pris avant la connexion : un comptage en attente n'occupe pas le pool.
         let _slot = self
             .count_slots
             .acquire()
             .await
             .expect("le sémaphore n'est jamais fermé");
+        let built = count_rows(&MySql, t, filters);
         let mut conn = self.conn().await?;
         let n: Option<u64> = conn
-            .query_first(count_rows(&MySql, t).sql)
+            .exec_first(built.sql.as_str(), to_params(&built.params))
             .await
             .map_err(query_err)?;
         Ok(RowCount {
@@ -287,6 +413,25 @@ impl Driver for MySqlDriver {
             estimated: false,
         })
     }
+}
+
+/// Colonnes enum de `t` d'après `information_schema` ; `None` si la lecture échoue.
+async fn read_enum_columns(conn: &mut Conn, t: &TableRef) -> Option<EnumColumns> {
+    let found: Vec<(String, String)> = conn
+        .exec(
+            "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
+             AND DATA_TYPE = 'enum'",
+            (t.database.as_deref(), t.name.as_str()),
+        )
+        .await
+        .ok()?;
+    Some(
+        found
+            .into_iter()
+            .map(|(name, ty)| (name, value::parse_enum_values(&ty)))
+            .collect(),
+    )
 }
 
 /// Cellule binaire à partir de sa taille (`OCTET_LENGTH`) et de son aperçu hexadécimal.
@@ -382,6 +527,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "docker"]
+    async fn strict_sql_mode_survives_connection_reset() {
+        // Mode strict forcé par session (jamais au niveau global) : une valeur invalide
+        // doit échouer au lieu d'être réécrite (`'abc'` → 0). Rejoué après COM_RESET_CONNECTION.
+        for (cfg, pw) in docker_servers() {
+            let d = MySqlDriver::connect(&cfg, pw, None).await.unwrap();
+            let mut conn = d.conn().await.unwrap();
+            let q = "SELECT @@SESSION.sql_mode";
+            let mode: Option<String> = conn.query_first(q).await.unwrap();
+            assert!(
+                mode.as_deref().unwrap().contains("STRICT_ALL_TABLES"),
+                "{:?}: {mode:?}",
+                cfg.port
+            );
+            conn.query_drop("SET SESSION sql_mode = ''").await.unwrap();
+            conn.reset().await.unwrap();
+            let after: Option<String> = conn.query_first(q).await.unwrap();
+            assert!(
+                after.as_deref().unwrap().contains("STRICT_ALL_TABLES"),
+                "{:?}: {after:?}",
+                cfg.port
+            );
+        }
+    }
+
     #[test]
     fn pool_opts_replay_charset_after_reset_and_keep_alive() {
         let cfg = ConnectionConfig {
@@ -400,7 +571,10 @@ mod tests {
         };
         let opts = mysql_async::Opts::from(pool_opts(&cfg, None, None));
         // `setup` est rejoué après COM_RESET_CONNECTION, `init` non.
-        assert_eq!(opts.setup(), ["SET NAMES utf8mb4".to_string()]);
+        assert_eq!(
+            opts.setup(),
+            ["SET NAMES utf8mb4".to_string(), STRICT_SQL_MODE.to_string()]
+        );
         assert_eq!(opts.tcp_keepalive(), Some(KEEPALIVE_IDLE));
         assert_eq!(opts.pool_opts().constraints().max(), POOL_MAX);
     }

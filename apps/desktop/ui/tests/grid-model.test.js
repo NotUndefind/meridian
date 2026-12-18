@@ -344,3 +344,73 @@ test('total exact : totalEstimated reste faux', async () => {
   assert.equal(m.total, 100);
   assert.equal(m.totalEstimated, false);
 });
+
+// ---------- Filtres et rechargement ----------
+
+test('setFilters vide le cache et passe les filtres à fetchPage et fetchCount', async () => {
+  const pageCalls = [];
+  const countCalls = [];
+  const inner = fakePages(1000);
+  const fetchPage = (o, l, s, f) => { pageCalls.push(f); return inner(o, l, s); };
+  const fetchCount = async (f) => { countCalls.push(f); return { rows: f?.length ? 5 : 1000, estimated: false }; };
+  const m = createGridModel({ fetchPage, fetchCount });
+  await m.ensureRange(0, 10);
+  await tick();
+  assert.deepEqual(m.filters, []);
+  const filters = [{ column: 'id', op: 'eq', value: '3' }];
+  m.setFilters(filters);
+  assert.deepEqual(m.filters, filters);
+  assert.equal(m.rowAt(0), undefined);
+  assert.equal(m.rowCount, 0);
+  await m.ensureRange(0, 10);
+  await tick();
+  assert.deepEqual(pageCalls.at(-1), filters);
+  assert.deepEqual(countCalls.at(-1), filters);
+  assert.equal(countCalls.length, 2);
+  assert.equal(m.total, 5);
+});
+
+test('le comptage d’une génération périmée est ignoré', async () => {
+  const pending = [];
+  const fetchCount = () => new Promise((resolve) => pending.push(resolve));
+  const m = createGridModel({ fetchPage: fakePages(10), fetchCount });
+  await tick();
+  m.setFilters([{ column: 'id', op: 'eq', value: '1' }]);
+  await tick();
+  assert.equal(pending.length, 2);
+  pending[1]({ rows: 1, estimated: false });
+  await tick();
+  pending[0]({ rows: 999, estimated: true });
+  await tick();
+  assert.equal(m.total, 1);
+  assert.equal(m.totalEstimated, false);
+});
+
+test('reload garde tri et filtres et redemande les pages', async () => {
+  const fp = spyPages(1000);
+  let counts = 0;
+  const m = createGridModel({ fetchPage: fp, fetchCount: async () => { counts++; return { rows: 1000, estimated: false }; } });
+  m.toggleSort('id');
+  m.setFilters([{ column: 'id', op: 'ge', value: '2' }]);
+  await m.ensureRange(0, 10);
+  await tick();
+  const before = counts;
+  m.reload();
+  assert.deepEqual(m.sort, [{ column: 'id', descending: false }]);
+  assert.deepEqual(m.filters, [{ column: 'id', op: 'ge', value: '2' }]);
+  assert.equal(m.rowAt(0), undefined);
+  await m.ensureRange(0, 10);
+  await tick();
+  assert.equal(fp.calls.length, 2);
+  assert.deepEqual(fp.calls.at(-1).sort, [{ column: 'id', descending: false }]);
+  assert.equal(counts, before + 1);
+});
+
+test('toggleSort ne relance pas le comptage', async () => {
+  let counts = 0;
+  const m = createGridModel({ fetchPage: fakePages(10), fetchCount: async () => { counts++; return { rows: 10, estimated: false }; } });
+  await tick();
+  m.toggleSort('id');
+  await tick();
+  assert.equal(counts, 1);
+});

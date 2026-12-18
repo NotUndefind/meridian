@@ -6,12 +6,13 @@ use async_trait::async_trait;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
-use super::Driver;
+use super::{row_gone_error, Driver};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Column, DbObject, ObjectKind, Page, PageQuery, RowCount, SchemaObjects, TableRef, Value,
+    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount,
+    SchemaObjects, TableRef, Value,
 };
-use crate::sql::{count_rows, select_page, Dialect, Sqlite};
+use crate::sql::{build_change, count_rows, select_page, Dialect, Sqlite};
 
 const PREVIEW_BYTES: usize = 32;
 /// Attente maximale quand une autre application verrouille la base.
@@ -150,19 +151,29 @@ impl Driver for SqliteDriver {
     async fn page(&self, q: &PageQuery) -> Result<Page> {
         let built = select_page(&Sqlite, q);
         let (offset, limit) = (q.offset, q.limit as usize);
+        let params = built.params;
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&built.sql).map_err(query_err)?;
             let columns: Vec<Column> = stmt
                 .columns()
                 .iter()
-                .map(|c| Column {
-                    name: c.name().to_string(),
-                    type_name: c.decl_type().unwrap_or("").to_string(),
+                .map(|c| {
+                    let type_name = c.decl_type().unwrap_or("").to_string();
+                    let lower = type_name.to_lowercase();
+                    Column {
+                        name: c.name().to_string(),
+                        editable: !lower.contains("blob"),
+                        kind: sqlite_kind(&lower),
+                        enum_values: vec![],
+                        type_name,
+                    }
                 })
                 .collect();
             let types: Vec<String> = columns.iter().map(|c| c.type_name.to_lowercase()).collect();
             let mut rows = Vec::new();
-            let mut cursor = stmt.query([]).map_err(query_err)?;
+            let mut cursor = stmt
+                .query(rusqlite::params_from_iter(params))
+                .map_err(query_err)?;
             while let Some(row) = cursor.next().map_err(query_err)? {
                 let cells = types
                     .iter()
@@ -183,16 +194,67 @@ impl Driver for SqliteDriver {
         .await
     }
 
-    async fn count(&self, t: &TableRef) -> Result<RowCount> {
-        let built = count_rows(&Sqlite, t);
+    async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
+        let built = count_rows(&Sqlite, t, filters);
         run_blocking(self.count_conn(), move |conn| {
             let n: i64 = conn
-                .query_row(&built.sql, [], |r| r.get(0))
+                .query_row(&built.sql, rusqlite::params_from_iter(built.params), |r| {
+                    r.get(0)
+                })
                 .map_err(query_err)?;
             Ok(RowCount {
                 rows: u64::try_from(n).unwrap_or(0),
                 estimated: false,
             })
+        })
+        .await
+    }
+
+    async fn primary_key(&self, t: &TableRef) -> Result<Vec<String>> {
+        let schema = t.schema.clone().unwrap_or_else(|| "main".into());
+        let sql = format!(
+            "PRAGMA {}.table_info({})",
+            Sqlite.quote_ident(&schema),
+            Sqlite.quote_ident(&t.name)
+        );
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&sql).map_err(query_err)?;
+            let mut keys = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)))
+                .map_err(query_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            keys.retain(|(pk, _)| *pk > 0);
+            keys.sort_by_key(|(pk, _)| *pk);
+            Ok(keys.into_iter().map(|(_, name)| name).collect())
+        })
+        .await
+    }
+
+    async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let built = changes
+            .iter()
+            .map(|c| build_change(&Sqlite, t, c))
+            .collect::<Result<Vec<_>>>()?;
+        let checked: Vec<bool> = changes
+            .iter()
+            .map(|c| !matches!(c, Change::Insert { .. }))
+            .collect();
+        self.with_conn(move |conn| {
+            // Le drop sans commit annule la transaction.
+            let tx = conn.unchecked_transaction().map_err(query_err)?;
+            for (i, (b, must_hit)) in built.iter().zip(&checked).enumerate() {
+                let n = tx
+                    .execute(&b.sql, rusqlite::params_from_iter(&b.params))
+                    .map_err(query_err)?;
+                if *must_hit && n != 1 {
+                    return Err(row_gone_error(i));
+                }
+            }
+            tx.commit().map_err(query_err)
         })
         .await
     }
@@ -223,6 +285,36 @@ fn convert(v: ValueRef<'_>, declared: &str) -> Value {
     }
 }
 
+/// Famille d'une colonne selon son type déclaré (règles d'affinité SQLite,
+/// affinées pour les dates et booléens) ; `declared` est en minuscules.
+fn sqlite_kind(declared: &str) -> ColumnKind {
+    let has = |needle: &str| declared.contains(needle);
+    if has("bool") {
+        ColumnKind::Bool
+    } else if has("datetime") || has("timestamp") {
+        ColumnKind::Datetime
+    } else if has("date") {
+        ColumnKind::Date
+    } else if has("time") {
+        ColumnKind::Time
+    } else if has("json") {
+        ColumnKind::Json
+    } else if has("int") {
+        ColumnKind::Number
+    } else if has("char") || has("clob") || has("text") {
+        ColumnKind::Text
+    } else if has("blob") {
+        ColumnKind::Binary
+    } else if ["real", "floa", "doub", "numeric", "decimal"]
+        .iter()
+        .any(|n| has(n))
+    {
+        ColumnKind::Number
+    } else {
+        ColumnKind::Text
+    }
+}
+
 fn convert_text(text: &str, declared: &str) -> Value {
     if declared.contains("json") {
         if let Ok(json) = serde_json::from_str(text) {
@@ -242,6 +334,34 @@ fn convert_text(text: &str, declared: &str) -> Value {
 mod tests {
     use super::*;
     use crate::model::{PageQuery, TableRef};
+
+    #[test]
+    fn kind_follows_declared_type_affinity() {
+        use ColumnKind::*;
+        for (declared, kind) in [
+            ("integer", Number),
+            ("bigint", Number),
+            ("unsigned big int", Number),
+            ("real", Number),
+            ("double precision", Number),
+            ("float", Number),
+            ("numeric(10,2)", Number),
+            ("decimal", Number),
+            ("bool", Bool),
+            ("boolean", Bool),
+            ("date", Date),
+            ("datetime", Datetime),
+            ("timestamp", Datetime),
+            ("time", Time),
+            ("blob", Binary),
+            ("json", Json),
+            ("text", Text),
+            ("varchar(20)", Text),
+            ("", Text),
+        ] {
+            assert_eq!(sqlite_kind(declared), kind, "{declared:?}");
+        }
+    }
 
     fn table(name: &str) -> TableRef {
         TableRef {
@@ -274,13 +394,14 @@ mod tests {
 
         let counting = tokio::spawn({
             let drv = Arc::clone(&drv);
-            async move { drv.count(&table("n")).await }
+            async move { drv.count(&table("n"), &[]).await }
         });
         let query = PageQuery {
             table: table("n"),
             sort: vec![],
             offset: 0,
             limit: 300,
+            filters: vec![],
         };
         let page = tokio::time::timeout(Duration::from_secs(2), drv.page(&query)).await;
         let count_done_early = counting.is_finished();

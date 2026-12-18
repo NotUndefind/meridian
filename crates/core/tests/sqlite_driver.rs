@@ -1,7 +1,10 @@
 use meridian_core::driver::sqlite::SqliteDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
-use meridian_core::model::{DbObject, ObjectKind, PageQuery, RowCount, TableRef, Value};
+use meridian_core::model::{
+    Assign, Change, ColumnKind, DbObject, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
+    RowCount, TableRef, Value,
+};
 use serde_json::json;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -20,6 +23,7 @@ fn q(name: &str, offset: u64, limit: u32) -> PageQuery {
         sort: vec![],
         offset,
         limit,
+        filters: vec![],
     }
 }
 
@@ -147,10 +151,239 @@ async fn page_reports_has_more() {
 async fn count_counts() {
     let (_dir, drv) = numbers_fixture();
     assert_eq!(
-        drv.count(&table("n")).await.unwrap(),
+        drv.count(&table("n"), &[]).await.unwrap(),
         RowCount {
             rows: 301,
             estimated: false
         }
     );
+}
+
+fn edit_fixture() -> (TempDir, SqliteDriver) {
+    fixture(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, n TEXT, k INTEGER, b BLOB);
+         INSERT INTO t VALUES (1,'a50%x',1,x'00'), (2,'b',2,NULL), (3,NULL,3,NULL);
+         CREATE TABLE nokey(x);
+         CREATE VIEW v AS SELECT id FROM t;",
+    )
+}
+
+fn flt(column: &str, op: FilterOp, value: &str) -> Filter {
+    Filter {
+        column: column.into(),
+        op,
+        value: value.into(),
+        to: String::new(),
+    }
+}
+
+async fn ids(drv: &SqliteDriver, filters: Vec<Filter>) -> Vec<Value> {
+    let mut query = q("t", 0, 300);
+    query.sort = vec![meridian_core::model::Sort {
+        column: "id".into(),
+        descending: false,
+    }];
+    query.filters = filters;
+    drv.page(&query)
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect()
+}
+
+fn key(id: i64) -> Vec<KeyPart> {
+    vec![KeyPart {
+        column: "id".into(),
+        value: Value::Int(id),
+    }]
+}
+
+fn set(column: &str, value: Option<&str>) -> Assign {
+    Assign {
+        column: column.into(),
+        value: value.map(String::from),
+    }
+}
+
+#[tokio::test]
+async fn filters_page_and_count() {
+    let (_dir, drv) = edit_fixture();
+    let f = vec![flt("k", FilterOp::Ge, "2")];
+    assert_eq!(
+        ids(&drv, f.clone()).await,
+        vec![Value::Int(2), Value::Int(3)]
+    );
+    assert_eq!(drv.count(&table("t"), &f).await.unwrap().rows, 2);
+}
+
+#[tokio::test]
+async fn contains_matches_wildcards_literally() {
+    let (_dir, drv) = edit_fixture();
+    assert_eq!(
+        ids(&drv, vec![flt("n", FilterOp::Contains, "0%")]).await,
+        vec![Value::Int(1)]
+    );
+    assert!(ids(&drv, vec![flt("n", FilterOp::Contains, "_")])
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn is_null_and_in() {
+    let (_dir, drv) = edit_fixture();
+    assert_eq!(
+        ids(&drv, vec![flt("n", FilterOp::IsNull, "")]).await,
+        vec![Value::Int(3)]
+    );
+    assert_eq!(
+        ids(&drv, vec![flt("id", FilterOp::In, "1,3")]).await,
+        vec![Value::Int(1), Value::Int(3)]
+    );
+}
+
+#[tokio::test]
+async fn primary_key_and_editable_columns() {
+    let (_dir, drv) = edit_fixture();
+    assert_eq!(drv.primary_key(&table("t")).await.unwrap(), vec!["id"]);
+    assert!(drv.primary_key(&table("nokey")).await.unwrap().is_empty());
+    assert!(drv.primary_key(&table("v")).await.unwrap().is_empty());
+    let page = drv.page(&q("t", 0, 10)).await.unwrap();
+    let editable: Vec<bool> = page.columns.iter().map(|c| c.editable).collect();
+    assert_eq!(editable, vec![true, true, true, false]);
+}
+
+async fn rows(drv: &SqliteDriver) -> Vec<(i64, Option<String>)> {
+    let page = drv.page(&q("t", 0, 300)).await.unwrap();
+    page.rows
+        .iter()
+        .map(|r| {
+            let id = match r[0] {
+                Value::Int(i) => i,
+                _ => panic!("id"),
+            };
+            let n = match &r[1] {
+                Value::Text(s) => Some(s.clone()),
+                Value::Null => None,
+                v => panic!("{v:?}"),
+            };
+            (id, n)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn apply_update_insert_delete_in_one_go() {
+    let (_dir, drv) = edit_fixture();
+    drv.apply(
+        &table("t"),
+        &[
+            Change::Delete { key: key(3) },
+            Change::Update {
+                key: key(1),
+                set: vec![set("n", Some("z"))],
+            },
+            Change::Insert {
+                values: vec![set("n", Some("new")), set("k", Some("9"))],
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    // Sans AUTOINCREMENT, SQLite réutilise l'id 3 libéré : on ne dépend pas de l'id inséré.
+    let got: Vec<Option<String>> = rows(&drv).await.into_iter().map(|(_, n)| n).collect();
+    assert_eq!(
+        got,
+        vec![Some("z".into()), Some("b".into()), Some("new".into())]
+    );
+}
+
+#[tokio::test]
+async fn apply_rolls_back_when_row_is_gone() {
+    let (_dir, drv) = edit_fixture();
+    let err = drv
+        .apply(
+            &table("t"),
+            &[
+                Change::Update {
+                    key: key(1),
+                    set: vec![set("n", Some("ok"))],
+                },
+                Change::Update {
+                    key: key(99),
+                    set: vec![set("n", Some("x"))],
+                },
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Query(_)));
+    assert!(err.to_string().contains("n° 2"), "{err}");
+    assert_eq!(rows(&drv).await[0], (1, Some("a50%x".into())));
+}
+
+#[tokio::test]
+async fn apply_sets_null_and_empty_string() {
+    let (_dir, drv) = edit_fixture();
+    drv.apply(
+        &table("t"),
+        &[
+            Change::Update {
+                key: key(2),
+                set: vec![set("n", None)],
+            },
+            Change::Update {
+                key: key(1),
+                set: vec![set("n", Some(""))],
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let r = rows(&drv).await;
+    assert_eq!(r[0], (1, Some("".into())));
+    assert_eq!(r[1], (2, None));
+}
+
+#[tokio::test]
+async fn apply_empty_is_ok() {
+    let (_dir, drv) = edit_fixture();
+    drv.apply(&table("t"), &[]).await.unwrap();
+}
+
+#[tokio::test]
+async fn column_kinds_follow_affinity_and_between_filters() {
+    let (_dir, drv) = fixture(
+        "CREATE TABLE k(id INTEGER, price REAL, ok BOOLEAN, d DATE, at DATETIME, t TIME, b BLOB, s VARCHAR(9), x);
+         INSERT INTO k VALUES (1, 1.5, 1, '2026-01-01', '2026-01-01 10:00:00', '10:00:00', x'00', 'a', 1),
+                              (2, 2.5, 0, '2026-02-01', '2026-02-01 10:00:00', '11:00:00', NULL, 'b', 2),
+                              (3, 3.5, 1, '2026-03-01', '2026-03-01 10:00:00', '12:00:00', NULL, 'c', 3);",
+    );
+    let p = drv.page(&q("k", 0, 10)).await.unwrap();
+    let kinds: Vec<ColumnKind> = p.columns.iter().map(|c| c.kind).collect();
+    use ColumnKind::*;
+    assert_eq!(
+        kinds,
+        [Number, Number, Bool, Date, Datetime, Time, Binary, Text, Text]
+    );
+    let between = |column: &str, from: &str, to: &str| Filter {
+        to: to.into(),
+        ..flt(column, FilterOp::Between, from)
+    };
+    let mut query = q("k", 0, 10);
+    query.filters = vec![between("d", "2026-01-15", "2026-03-01")];
+    let ids: Vec<Value> = drv
+        .page(&query)
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
+    assert_eq!(ids, [Value::Int(2), Value::Int(3)]);
+    let f = [between("at", "2026-01-01 10:00:00", "2026-02-01 10:00:00")];
+    assert_eq!(drv.count(&table("k"), &f).await.unwrap().rows, 2);
+    let f = [flt("ok", FilterOp::Eq, "0")];
+    assert_eq!(drv.count(&table("k"), &f).await.unwrap().rows, 1);
 }

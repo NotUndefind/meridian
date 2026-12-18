@@ -28,6 +28,8 @@ pub fn run() {
             commands::list_objects,
             commands::get_page,
             commands::count_rows,
+            commands::primary_key,
+            commands::apply_changes,
         ])
         .run(tauri::generate_context!())
         .expect("erreur au lancement de Meridian");

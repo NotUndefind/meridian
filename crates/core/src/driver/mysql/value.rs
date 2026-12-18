@@ -3,7 +3,7 @@
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::{Column, Value as My};
 
-use crate::model::Value;
+use crate::model::{ColumnKind, Value};
 
 /// Jeu de caractères `binary` : données brutes, pas du texte.
 const BINARY_CHARSET: u16 = 63;
@@ -92,6 +92,71 @@ pub(super) fn type_name(col: &Column) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Famille de type d'une colonne ; `TINYINT(1)` (alias `BOOL`) est un booléen.
+pub(super) fn column_kind(col: &Column) -> ColumnKind {
+    use ColumnType::*;
+    if is_binary(col) {
+        return ColumnKind::Binary;
+    }
+    let flags = col.flags();
+    match col.column_type() {
+        MYSQL_TYPE_TINY if col.column_length() == 1 => ColumnKind::Bool,
+        MYSQL_TYPE_TINY
+        | MYSQL_TYPE_SHORT
+        | MYSQL_TYPE_INT24
+        | MYSQL_TYPE_LONG
+        | MYSQL_TYPE_LONGLONG
+        | MYSQL_TYPE_YEAR
+        | MYSQL_TYPE_FLOAT
+        | MYSQL_TYPE_DOUBLE
+        | MYSQL_TYPE_DECIMAL
+        | MYSQL_TYPE_NEWDECIMAL => ColumnKind::Number,
+        MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => ColumnKind::Date,
+        MYSQL_TYPE_DATETIME
+        | MYSQL_TYPE_DATETIME2
+        | MYSQL_TYPE_TIMESTAMP
+        | MYSQL_TYPE_TIMESTAMP2 => ColumnKind::Datetime,
+        MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => ColumnKind::Time,
+        MYSQL_TYPE_JSON => ColumnKind::Json,
+        MYSQL_TYPE_VECTOR => ColumnKind::Binary,
+        MYSQL_TYPE_ENUM => ColumnKind::Enum,
+        _ if flags.contains(ColumnFlags::ENUM_FLAG) => ColumnKind::Enum,
+        MYSQL_TYPE_SET => ColumnKind::Other,
+        _ if flags.contains(ColumnFlags::SET_FLAG) => ColumnKind::Other,
+        ty if is_string(ty) => ColumnKind::Text,
+        _ => ColumnKind::Other,
+    }
+}
+
+/// Valeurs de `enum('a','it''s')` (forme de `information_schema.COLUMNS.COLUMN_TYPE`).
+pub(super) fn parse_enum_values(column_type: &str) -> Vec<String> {
+    let Some(inner) = column_type
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("enum("))
+        .and_then(|_| column_type[5..].strip_suffix(')'))
+    else {
+        return vec![];
+    };
+    let mut values = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            continue; // séparateurs `,` et espaces
+        }
+        let mut value = String::new();
+        loop {
+            match chars.next() {
+                None => return values,
+                Some('\'') if chars.next_if_eq(&'\'').is_some() => value.push('\''),
+                Some('\'') => break,
+                Some(c) => value.push(c),
+            }
+        }
+        values.push(value);
+    }
+    values
 }
 
 /// Aperçu d'une valeur binaire : taille totale et premiers octets en hexadécimal.
@@ -208,6 +273,50 @@ mod tests {
 
     fn col(ty: ColumnType) -> Column {
         Column::new(ty).with_character_set(BINARY)
+    }
+
+    #[test]
+    fn enum_values_unquote_doubled_quotes() {
+        assert_eq!(parse_enum_values("enum('ok','ko')"), ["ok", "ko"]);
+        assert_eq!(
+            parse_enum_values("ENUM('it''s','a,b','')"),
+            ["it's", "a,b", ""]
+        );
+        assert!(parse_enum_values("varchar(10)").is_empty());
+    }
+
+    #[test]
+    fn column_kind_by_type() {
+        use ColumnKind::*;
+        use ColumnType::*;
+        let text = |ty| Column::new(ty).with_character_set(UTF8MB4);
+        for (c, kind) in [
+            (col(MYSQL_TYPE_TINY).with_column_length(1), Bool),
+            (col(MYSQL_TYPE_TINY).with_column_length(4), Number),
+            (col(MYSQL_TYPE_LONGLONG), Number),
+            (col(MYSQL_TYPE_NEWDECIMAL), Number),
+            (col(MYSQL_TYPE_DOUBLE), Number),
+            (col(MYSQL_TYPE_YEAR), Number),
+            (col(MYSQL_TYPE_DATE), Date),
+            (col(MYSQL_TYPE_DATETIME), Datetime),
+            (col(MYSQL_TYPE_TIMESTAMP), Datetime),
+            (col(MYSQL_TYPE_TIME), Time),
+            (col(MYSQL_TYPE_JSON), Json),
+            (col(MYSQL_TYPE_BLOB), Binary),
+            (col(MYSQL_TYPE_BIT), Binary),
+            (text(MYSQL_TYPE_BLOB), Text),
+            (text(MYSQL_TYPE_VAR_STRING), Text),
+            (
+                text(MYSQL_TYPE_STRING).with_flags(ColumnFlags::ENUM_FLAG),
+                Enum,
+            ),
+            (
+                text(MYSQL_TYPE_STRING).with_flags(ColumnFlags::SET_FLAG),
+                Other,
+            ),
+        ] {
+            assert_eq!(column_kind(&c), kind, "{:?}", c.column_type());
+        }
     }
 
     #[test]
