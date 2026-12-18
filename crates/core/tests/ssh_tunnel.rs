@@ -209,3 +209,36 @@ async fn drop_closes_local_port() {
         "le port {addr} écoute encore"
     );
 }
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn drop_outside_runtime_closes_session() {
+    use tokio::io::AsyncReadExt;
+
+    let dir = TempDir::new().unwrap();
+    let files = trusted_host_keys(dir.path()).await;
+    let ssh = ssh_config(SshAuth::Password);
+    let tunnel = open(&ssh, Some("meridian"), "postgres", 5432, &files)
+        .await
+        .expect("tunnel");
+    let addr = tunnel.local_addr();
+    // Client déjà relayé : PostgreSQL attend son message de démarrage sans rien envoyer.
+    let mut client = TcpStream::connect(addr)
+        .await
+        .expect("port local du tunnel");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Lâché depuis un thread sans runtime tokio (cas d'un thread Tauri).
+    std::thread::spawn(move || drop(tunnel)).join().unwrap();
+
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf)).await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "le client relayé est resté ouvert après drop : {read:?}"
+    );
+    assert!(
+        TcpStream::connect(addr).await.is_err(),
+        "le port {addr} écoute encore"
+    );
+}

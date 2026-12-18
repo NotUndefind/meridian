@@ -9,7 +9,7 @@ use russh::client::{self, AuthResult, Handle};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::Disconnect;
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use super::known_hosts::{check_host_key, host_key_info, HostKeyFiles, HostKeyInfo, HostKeyStatus};
 use crate::error::{CoreError, Result};
@@ -53,6 +53,8 @@ pub struct Tunnel {
     local_addr: SocketAddr,
     handle: Arc<Handle<Client>>,
     listener: JoinHandle<()>,
+    /// Runtime d'ouverture : `Drop` peut venir d'un thread sans runtime tokio.
+    runtime: tokio::runtime::Handle,
 }
 
 impl Tunnel {
@@ -63,13 +65,14 @@ impl Tunnel {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        // Abandonner la tâche d'écoute lâche aussi son `JoinSet` : les relais
+        // en cours sont annulés.
         self.listener.abort();
+        // Lâcher le `Handle` ne termine pas la session russh : on la coupe.
         let handle = self.handle.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _ = handle.disconnect(Disconnect::ByApplication, "", "fr").await;
-            });
-        }
+        self.runtime.spawn(async move {
+            let _ = handle.disconnect(Disconnect::ByApplication, "", "fr").await;
+        });
     }
 }
 
@@ -220,7 +223,10 @@ pub async fn open_tunnel(
     let accept_handle = handle.clone();
     let remote_host = remote_host.to_string();
     let task = tokio::spawn(async move {
+        // Relais par client, annulés avec la tâche d'écoute.
+        let mut relays = JoinSet::new();
         loop {
+            while relays.try_join_next().is_some() {}
             let (mut socket, peer) = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(_) => {
@@ -231,7 +237,7 @@ pub async fn open_tunnel(
             };
             let handle = accept_handle.clone();
             let remote_host = remote_host.clone();
-            tokio::spawn(async move {
+            relays.spawn(async move {
                 // Un canal refusé ne ferme que ce client.
                 let Ok(channel) = handle
                     .channel_open_direct_tcpip(
@@ -254,5 +260,6 @@ pub async fn open_tunnel(
         local_addr,
         handle,
         listener: task,
+        runtime: tokio::runtime::Handle::current(),
     })
 }
