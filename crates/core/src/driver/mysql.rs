@@ -1,14 +1,16 @@
 mod value;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
 use mysql_async::{
-    Conn, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, TxOpts,
+    Conn, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, TxOpts,
 };
 use tokio::sync::Semaphore;
 
@@ -43,10 +45,14 @@ const SYSTEM_DATABASES: [&str; 4] = ["information_schema", "performance_schema",
 /// échoue et annule le lot au lieu d'être réécrite sans bruit (`'abc'` → 0 dans un INT).
 const STRICT_SQL_MODE: &str =
     "SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'STRICT_ALL_TABLES')";
+/// `ER_QUERY_INTERRUPTED` : instruction arrêtée par `KILL QUERY`.
+const QUERY_INTERRUPTED: u16 = 1317;
 
 /// Driver MySQL / MariaDB. Chaque appel prend sa propre connexion dans le pool :
 /// un `count` lent ne bloque pas l'affichage des pages (les comptages sont limités à `COUNT_SLOTS`).
 pub struct MySqlDriver {
+    /// Options du pool, reprises pour les connexions des canaux.
+    opts: Opts,
     pool: Pool,
     count_slots: Semaphore,
     /// `hôte:port`, cité dans les erreurs de connexion.
@@ -57,6 +63,22 @@ pub struct MySqlDriver {
     /// Valeurs des colonnes enum par table (base, nom), lues une fois dans
     /// `information_schema` ; vidé à chaque `objects` (rafraîchissement de la barre latérale).
     enum_cache: Mutex<HashMap<(Option<String>, String), EnumColumns>>,
+    /// Connexions des onglets de requête, hors du pool.
+    channels: Mutex<HashMap<String, Arc<MyChannel>>>,
+}
+
+/// Connexion dédiée à un onglet de requête, hors du pool : une connexion rendue
+/// au pool est réinitialisée et perdrait sa transaction, ses `SET`, son `USE`.
+struct MyChannel {
+    /// Base demandée à l'ouverture (`USE` envoyé une seule fois).
+    database: Option<String>,
+    /// Tenu pendant tout `run` : une instruction à la fois par canal.
+    conn: tokio::sync::Mutex<Conn>,
+    /// Identifiant serveur de la connexion, visé par `KILL QUERY` sans verrouiller `conn`.
+    conn_id: u32,
+    /// Annulation demandée pendant le `run` en cours : un `SLEEP` interrompu renvoie 1
+    /// au lieu d'une erreur, seul ce drapeau distingue alors l'annulation.
+    cancel_requested: AtomicBool,
 }
 
 /// Colonnes enum d'une table et leurs valeurs.
@@ -79,8 +101,10 @@ impl MySqlDriver {
     ) -> Result<MySqlDriver> {
         let host = cfg.host.as_deref().unwrap_or("localhost");
         let port = cfg.port.unwrap_or(DEFAULT_PORT);
+        let opts = Opts::from(pool_opts(cfg, password, via));
         let driver = MySqlDriver {
-            pool: Pool::new(pool_opts(cfg, password, via)),
+            pool: Pool::new(opts.clone()),
+            opts,
             count_slots: Semaphore::new(COUNT_SLOTS),
             address: match via {
                 Some(_) => format!("{host}:{port} (via SSH)"),
@@ -89,6 +113,7 @@ impl MySqlDriver {
             verify_tls: cfg.ssl == SslMode::Verify,
             connect_timeout,
             enum_cache: Mutex::default(),
+            channels: Mutex::default(),
         };
         // Valide les paramètres tout de suite ; le pool gère ensuite les reconnexions.
         drop(driver.conn().await?);
@@ -127,7 +152,15 @@ impl MySqlDriver {
 
     /// Connexion du pool ; son ouverture est bornée par `connect_timeout`.
     async fn conn(&self) -> Result<Conn> {
-        tokio::time::timeout(self.connect_timeout, self.pool.get_conn())
+        self.bounded(self.pool.get_conn()).await
+    }
+
+    /// Ouverture de connexion bornée par `connect_timeout`.
+    async fn bounded(
+        &self,
+        opening: impl Future<Output = std::result::Result<Conn, mysql_async::Error>>,
+    ) -> Result<Conn> {
+        tokio::time::timeout(self.connect_timeout, opening)
             .await
             .map_err(|_| {
                 CoreError::Connection(format!(
@@ -137,6 +170,52 @@ impl MySqlDriver {
                 ))
             })?
             .map_err(|e| connection_err(&self.address, self.verify_tls, e))
+    }
+
+    fn lock_channels(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<MyChannel>>> {
+        self.channels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Canal `ch`, ouvert au premier appel (avec `USE` de sa base) ; rouvert si
+    /// la base demandée a changé.
+    async fn channel(&self, ch: &QueryChannel) -> Result<Arc<MyChannel>> {
+        let existing = self.lock_channels().get(&ch.id).cloned();
+        if let Some(c) = existing.filter(|c| c.database == ch.database) {
+            return Ok(c);
+        }
+        let mut conn = self.bounded(Conn::new(self.opts.clone())).await?;
+        if let Some(db) = &ch.database {
+            conn.query_drop(format!("USE {}", MySql.quote_ident(db)))
+                .await
+                .map_err(query_err)?;
+        }
+        let channel = Arc::new(MyChannel {
+            database: ch.database.clone(),
+            conn_id: conn.id(),
+            conn: tokio::sync::Mutex::new(conn),
+            cancel_requested: AtomicBool::new(false),
+        });
+        self.lock_channels()
+            .insert(ch.id.clone(), Arc::clone(&channel));
+        Ok(channel)
+    }
+
+    /// Oublie `channel` s'il est toujours celui de `id` : le prochain `run` rouvre.
+    fn forget(&self, id: &str, channel: &Arc<MyChannel>) {
+        let mut channels = self.lock_channels();
+        if channels.get(id).is_some_and(|c| Arc::ptr_eq(c, channel)) {
+            channels.remove(id);
+        }
+    }
+
+    /// Interrompt l'instruction en cours de `channel` par une connexion du pool.
+    async fn kill_running(&self, channel: &MyChannel) -> Result<()> {
+        // Posé avant l'envoi : `run` le lit quand l'instruction se termine.
+        channel.cancel_requested.store(true, Ordering::SeqCst);
+        let mut conn = self.conn().await?;
+        conn.query_drop(format!("KILL QUERY {}", channel.conn_id))
+            .await
+            .map_err(query_err)
     }
 }
 
@@ -395,19 +474,54 @@ impl Driver for MySqlDriver {
         }
     }
 
-    async fn run(&self, _ch: &QueryChannel, _sql: &str, _max_rows: u32) -> Result<QueryResult> {
-        Err(CoreError::Unsupported(
-            "Exécution SQL pas encore disponible pour ce moteur.".into(),
-        ))
+    async fn run(&self, ch: &QueryChannel, sql: &str, max_rows: u32) -> Result<QueryResult> {
+        let channel = self.channel(ch).await?;
+        let mut conn = channel.conn.lock().await;
+        channel.cancel_requested.store(false, Ordering::SeqCst);
+        let started = Instant::now();
+        let outcome = run_statement(&mut conn, sql, max_rows as usize).await;
+        let cancelled = channel.cancel_requested.load(Ordering::SeqCst);
+        drop(conn);
+        match outcome {
+            _ if cancelled => Err(CoreError::Cancelled),
+            Err(mysql_async::Error::Server(s)) if s.code == QUERY_INTERRUPTED => {
+                Err(CoreError::Cancelled)
+            }
+            Err(e @ mysql_async::Error::Server(_)) => Err(query_err(e)),
+            // Erreur hors serveur (connexion perdue…) : le canal sera rouvert.
+            Err(e) => {
+                self.forget(&ch.id, &channel);
+                Err(query_err(e))
+            }
+            Ok(mut result) => {
+                result.elapsed_ms =
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                Ok(result)
+            }
+        }
     }
 
-    async fn cancel(&self, _channel_id: &str) -> Result<()> {
-        Err(CoreError::Unsupported(
-            "Exécution SQL pas encore disponible pour ce moteur.".into(),
-        ))
+    async fn cancel(&self, channel_id: &str) -> Result<()> {
+        let channel = self.lock_channels().get(channel_id).cloned();
+        match channel {
+            // `conn` libre : rien ne tourne. Ne rien envoyer, sinon la demande
+            // pourrait interrompre la prochaine instruction du canal.
+            Some(c) if c.conn.try_lock().is_err() => self.kill_running(&c).await,
+            _ => Ok(()),
+        }
     }
 
-    async fn close_channel(&self, _channel_id: &str) {}
+    async fn close_channel(&self, channel_id: &str) {
+        // Retiré puis interrompu : l'instruction en cours s'arrête, et la connexion
+        // se ferme dès que `run` relâche le canal.
+        let channel = self.lock_channels().remove(channel_id);
+        if let Some(c) = channel {
+            if c.conn.try_lock().is_err() {
+                // Échec ignoré : la connexion est fermée quand `run` se termine.
+                let _ = self.kill_running(&c).await;
+            }
+        }
+    }
 
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
         // Pris avant la connexion : un comptage en attente n'occupe pas le pool.
@@ -426,6 +540,71 @@ impl Driver for MySqlDriver {
             rows: n.unwrap_or(0),
             estimated: false,
         })
+    }
+}
+
+/// Exécute `sql` en protocole texte (accepte toute instruction). Garde le dernier
+/// jeu de lignes : `max_rows` lignes au plus, toutes comptées ; `affected` seulement
+/// sans colonnes. `elapsed_ms` est rempli par l'appelant.
+async fn run_statement(
+    conn: &mut Conn,
+    sql: &str,
+    max_rows: usize,
+) -> std::result::Result<QueryResult, mysql_async::Error> {
+    let mut result = conn.query_iter(sql).await?;
+    let mut out = QueryResult {
+        columns: vec![],
+        rows: vec![],
+        total_rows: 0,
+        affected: None,
+        elapsed_ms: 0,
+    };
+    loop {
+        match result.columns().filter(|c| !c.is_empty()) {
+            Some(set_columns) => {
+                out.columns = set_columns.iter().map(result_column).collect();
+                out.rows.clear();
+                out.total_rows = 0;
+                out.affected = None;
+                let (rows, total) = (&mut out.rows, &mut out.total_rows);
+                result
+                    .for_each(|row| {
+                        *total += 1;
+                        if rows.len() < max_rows {
+                            let columns = row.columns();
+                            rows.push(
+                                columns
+                                    .iter()
+                                    .zip(row.unwrap())
+                                    .map(|(c, v)| mysql_to_value(c, v))
+                                    .collect(),
+                            );
+                        }
+                    })
+                    .await?;
+            }
+            None => {
+                if out.columns.is_empty() {
+                    out.affected = Some(result.affected_rows());
+                }
+                // Passe au jeu suivant s'il y en a un.
+                result.for_each(drop).await?;
+            }
+        }
+        if result.is_empty() {
+            return Ok(out);
+        }
+    }
+}
+
+/// Colonne d'un résultat SQL : jamais modifiable.
+fn result_column(c: &mysql_async::Column) -> Column {
+    Column {
+        name: c.name_str().into_owned(),
+        type_name: value::type_name(c),
+        editable: false,
+        kind: value::column_kind(c),
+        enum_values: vec![],
     }
 }
 
