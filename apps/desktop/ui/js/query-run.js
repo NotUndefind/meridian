@@ -17,30 +17,56 @@ export function statementAt(spans, cursor) {
   return found;
 }
 
-/** mode 'current' : sélection non vide → spans recouvrant [from, to) ; sinon [statementAt(from)].
- *  mode 'all' : tous. */
+/** Texte à découper avant l'exécution : la sélection seule si elle est non vide (mode 'current'),
+ *  sinon tout le texte. → { sql, selected }. Exécuter le texte sélectionné, et non les instructions
+ *  entières qui le recoupent : vérifier une sous-requête ne lance jamais le DELETE qui l'entoure. */
+export function runSource(text, { from, to }, mode) {
+  if (mode === 'current' && to > from) return { sql: text.slice(from, to), selected: true };
+  return { sql: text, selected: false };
+}
+
+/** spans : découpage de runSource(...).sql. Sélection non vide → tous (ils viennent de la sélection) ;
+ *  curseur seul → [statementAt(from)] ; mode 'all' : tous. */
 export function statementsToRun(spans, { from, to }, mode) {
-  if (mode === 'all') return [...spans];
-  if (to > from) return spans.filter((s) => s.start < to && s.end > from);
+  if (mode === 'all' || to > from) return [...spans];
   const span = statementAt(spans, from);
   return span ? [span] : [];
 }
 
+export const CANCEL_RETRY_MS = 250;
+
 /** Lance les instructions une à une ; s'arrête à la première erreur ou après cancel().
  *  La première instruction est lancée de façon synchrone (cancel() juste après l'appel l'atteint).
+ *  cancel() envoie cancelQuery tout de suite puis toutes les `retryMs` tant que l'instruction en vol
+ *  n'est pas terminée : une demande qui arrive avant que l'instruction tourne (canal en cours
+ *  d'ouverture, entre deux étapes) ne fait rien côté Rust et serait sinon perdue.
  *  Renvoie { promise, cancel() } ; promise → { entries, cancelled }. */
-export function runStatements(statements, { runStatement, cancelQuery, onProgress = () => {} }) {
+export function runStatements(statements, {
+  runStatement, cancelQuery, onProgress = () => {},
+  retryMs = CANCEL_RETRY_MS, setInterval = globalThis.setInterval, clearInterval = globalThis.clearInterval,
+}) {
   const entries = [];
   let cancelRequested = false;
   let inFlight = false;
-  let cancelSent = false;
+  let retry = null;
+
+  const sendCancel = () => {
+    try {
+      Promise.resolve(cancelQuery()).catch(() => {});
+    } catch {
+      // Échec ignoré, comme un rejet : le renvoi suivant retentera.
+    }
+  };
+  const stopRetry = () => {
+    if (retry !== null) clearInterval(retry);
+    retry = null;
+  };
 
   const cancel = () => {
     cancelRequested = true;
-    if (inFlight && !cancelSent) {
-      cancelSent = true;
-      Promise.resolve(cancelQuery()).catch(() => {});
-    }
+    if (!inFlight) return;
+    sendCancel();
+    if (retry === null) retry = setInterval(sendCancel, retryMs);
   };
 
   const loop = async () => {
@@ -55,6 +81,7 @@ export function runStatements(statements, { runStatement, cancelQuery, onProgres
         entry = { index, text: statement.text, ok: false, error };
       } finally {
         inFlight = false;
+        stopRetry();
       }
       entries.push(entry);
       onProgress(entry, statements.length);
@@ -71,9 +98,13 @@ function oneLine(text) {
   return flat.length > MAX_LABEL ? `${flat.slice(0, MAX_LABEL)}…` : flat;
 }
 
+const CANCELLED = 'Requête annulée.';
+const isCancelled = (entry) => !entry.ok && entry.error?.code === 'cancelled';
+
 /** Ligne de « Messages » d'une instruction exécutée. */
 export function messageLine(entry) {
   const head = oneLine(entry.text);
+  if (isCancelled(entry)) return `${head} — ${CANCELLED}`;
   if (!entry.ok) return `${head} — erreur : ${entry.error?.message ?? 'erreur inconnue'}`;
   const { columns, rows, total_rows: total, affected, elapsed_ms: elapsed } = entry.result;
   if (columns.length === 0) {
@@ -94,12 +125,11 @@ export function resultTabs(entries) {
     .map((entry, i) => ({ label: `Résultat ${i + 1}`, entry }));
 }
 
-const CANCELLED = 'Requête annulée.';
-
-/** Lignes de « Messages » : [{ text, error }] ; « Requête annulée. » en dernier si l'exécution a été annulée. */
+/** Lignes de « Messages » : [{ text, error }]. Une instruction annulée apparaît une fois (« … — Requête annulée. »,
+ *  pas en erreur) ; annulation arrivée après la fin de l'instruction en cours : « Requête annulée. » en dernier. */
 export function panelMessages(entries, cancelled) {
-  const lines = entries.map((entry) => ({ text: messageLine(entry), error: !entry.ok }));
-  if (cancelled || entries.some((e) => !e.ok && e.error?.code === 'cancelled')) lines.push({ text: CANCELLED, error: false });
+  const lines = entries.map((entry) => ({ text: messageLine(entry), error: !entry.ok && !isCancelled(entry) }));
+  if (cancelled && !entries.some(isCancelled)) lines.push({ text: CANCELLED, error: false });
   return lines;
 }
 

@@ -4,11 +4,12 @@
 import { api } from '../api.js';
 import { h, toast, button } from '../ui.js';
 import { createSqlEditor } from '../sql-editor.js';
-import { statementsToRun, runStatements, progressText } from '../query-run.js';
+import { runSource, statementsToRun, runStatements, progressText } from '../query-run.js';
 import { createResultPanel } from './result-panel.js';
 
 /** Renvoie l'entrée d'onglet { kind: 'query', draft: null, saving: false, el, running, text(),
- *  show(), hide(), destroy(), run(mode), cancel(), copy(e) }. destroy() annule une exécution en cours et ferme le canal. */
+ *  show(), hide(), destroy(), run(mode), cancel(), copy(e) }. destroy() annule une exécution en cours et ferme le canal ;
+ *  sa promesse se résout quand la fermeture du canal a répondu. */
 export function createQueryTab({ sessionId, engine, channel, onError }) {
   let handle = null; // exécution en cours : { promise, cancel }
   let destroyed = false;
@@ -36,11 +37,11 @@ export function createQueryTab({ sessionId, engine, channel, onError }) {
 
   async function run(mode) {
     if (handle) { toast('Requête en cours…', 'orange'); return; }
-    const text = editor.text();
     const selection = editor.selection(); // avant l'attente : le curseur peut bouger pendant le découpage
+    const { sql } = runSource(editor.text(), selection, mode);
     let spans;
     try {
-      spans = await api.splitSql(engine, text);
+      spans = await api.splitSql(engine, sql);
     } catch (err) {
       if (!destroyed) onError(err);
       return;
@@ -52,6 +53,7 @@ export function createQueryTab({ sessionId, engine, channel, onError }) {
 
     progress.textContent = progressText(0, statements.length);
     setRunning(true);
+    panel.clear(); // l'ancien résultat ne doit pas passer pour celui de cette exécution
     const current = runStatements(statements, {
       runStatement: (sql) => api.runStatement(sessionId, channel, sql),
       cancelQuery: () => api.cancelQuery(sessionId, channel.id),
@@ -82,13 +84,15 @@ export function createQueryTab({ sessionId, engine, channel, onError }) {
     cancel,
     copy: (e) => panel.copy(e),
     destroy() {
-      if (destroyed) return;
+      if (destroyed) return Promise.resolve();
       destroyed = true;
       cancel();
-      api.closeQueryChannel(sessionId, channel.id).catch(() => {}); // canal jamais ouvert ou session fermée : rien à faire
+      // Canal jamais ouvert ou session fermée : rien à faire.
+      const closed = api.closeQueryChannel(sessionId, channel.id).catch(() => {});
       editor.destroy();
       panel.destroy();
       el.remove();
+      return closed;
     },
   };
   return entry;

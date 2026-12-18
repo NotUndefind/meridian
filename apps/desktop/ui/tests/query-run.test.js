@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { statementAt, statementsToRun, runStatements, messageLine, resultTabs, panelMessages, progressText } from '../js/query-run.js';
+import { statementAt, statementsToRun, runSource, runStatements, messageLine, resultTabs, panelMessages, progressText } from '../js/query-run.js';
 
 const norm = (s) => s.replace(/[\u202f\u00a0]/g, ' ');
 const spans = [{ start: 0, end: 8, text: 'SELECT 1' }, { start: 10, end: 18, text: 'SELECT 2' }];
@@ -18,16 +18,23 @@ test('statementAt avec emoji', () => {
   assert.equal(statementAt(s, "SELECT '😀';\nSEL".length).text, 'SELECT 2');
 });
 
-test('statementsToRun : sélection, curseur, tout', () => {
+test('runSource : une sélection non vide est le seul texte découpé', () => {
+  const text = 'DELETE FROM t WHERE id IN (SELECT id FROM u);\nSELECT 2';
+  const from = text.indexOf('SELECT id'); const to = text.indexOf(');');
+  assert.deepEqual(runSource(text, { from, to }, 'current'), { sql: 'SELECT id FROM u', selected: true });
+  assert.deepEqual(runSource(text, { from: 3, to: 3 }, 'current'), { sql: text, selected: false });
+  assert.deepEqual(runSource(text, { from, to }, 'all'), { sql: text, selected: false });
+  // Positions UTF-16 : l'emoji compte pour deux unités.
+  assert.equal(runSource("SELECT '😀'; SELECT 2", { from: 13, to: 21 }, 'current').sql, 'SELECT 2');
+});
+
+test('statementsToRun : sélection (spans du texte sélectionné), curseur, tout', () => {
+  // Les spans viennent alors du texte sélectionné : tous sont exécutés.
   assert.deepEqual(statementsToRun(spans, { from: 5, to: 12 }, 'current').map((s) => s.text), ['SELECT 1', 'SELECT 2']);
   assert.deepEqual(statementsToRun(spans, { from: 12, to: 12 }, 'current').map((s) => s.text), ['SELECT 2']);
   assert.equal(statementsToRun(spans, { from: 0, to: 0 }, 'all').length, 2);
   assert.deepEqual(statementsToRun([], { from: 0, to: 0 }, 'current'), []);
-});
-
-test('statementsToRun : sélection qui touche seulement le bord n’inclut pas l’instruction', () => {
-  assert.deepEqual(statementsToRun(spans, { from: 8, to: 10 }, 'current').map((s) => s.text), []);
-  assert.deepEqual(statementsToRun(spans, { from: 0, to: 8 }, 'current').map((s) => s.text), ['SELECT 1']);
+  assert.deepEqual(statementsToRun([], { from: 8, to: 10 }, 'current'), []); // sélection « ;\n » : rien
 });
 
 const ok = { columns: [], rows: [], total_rows: 0, affected: 1, elapsed_ms: 1 };
@@ -54,22 +61,86 @@ test('onProgress est appelé après chaque instruction', async () => {
   assert.deepEqual(seen, [[1, 2], [2, 2]]);
 });
 
+/** Horloge simulée : tick() lance les rappels de setInterval en attente. */
+function fakeClock() {
+  const timers = new Map(); let next = 1; const delays = [];
+  return {
+    setInterval: (fn, ms) => { delays.push(ms); timers.set(next, fn); return next++; },
+    clearInterval: (id) => { timers.delete(id); },
+    tick: () => { for (const fn of [...timers.values()]) fn(); },
+    get active() { return timers.size; },
+    delays,
+  };
+}
+
 test('cancel() annule l’instruction en cours et ne lance pas les suivantes', async () => {
   let release; let cancels = 0;
   const calls = [];
   const runStatement = (sql) => { calls.push(sql); return sql === 'A'
     ? new Promise((_, reject) => { release = () => reject({ code: 'cancelled', message: 'Requête annulée.' }); })
     : Promise.resolve(ok); };
-  const run = runStatements([{ text: 'A' }, { text: 'B' }], { runStatement, cancelQuery: async () => { cancels++; release(); } });
-  run.cancel();
+  const clock = fakeClock();
+  const run = runStatements([{ text: 'A' }, { text: 'B' }], { runStatement, cancelQuery: async () => { cancels++; release(); }, ...clock });
   run.cancel();
   const { entries, cancelled } = await run.promise;
   assert.equal(cancels, 1);
+  assert.equal(clock.active, 0, 'renvoi arrêté quand l’instruction se termine');
   assert.equal(cancelled, true);
   assert.equal(entries.length, 1);
   assert.equal(entries[0].ok, false);
   assert.equal(entries[0].error.code, 'cancelled');
   assert.deepEqual(calls, ['A']);
+});
+
+test('cancel() perdu : renvoyé toutes les 250 ms tant que l’instruction tourne', async () => {
+  let release; let cancels = 0;
+  const calls = [];
+  const runStatement = (sql) => { calls.push(sql); return sql === 'A' ? new Promise((resolve) => { release = () => resolve(ok); }) : Promise.resolve(ok); };
+  const clock = fakeClock();
+  // Les premières demandes n'atteignent rien (canal en cours d'ouverture) : seule la 3e interrompt.
+  const run = runStatements([{ text: 'A' }, { text: 'B' }], { runStatement, cancelQuery: async () => { cancels++; if (cancels === 3) release(); }, ...clock });
+  run.cancel();
+  assert.equal(cancels, 1, 'envoyé tout de suite');
+  assert.deepEqual(clock.delays, [250]);
+  clock.tick();
+  assert.equal(cancels, 2);
+  clock.tick();
+  const { entries, cancelled } = await run.promise;
+  assert.equal(cancels, 3);
+  assert.equal(clock.active, 0);
+  clock.tick();
+  assert.equal(cancels, 3, 'plus de renvoi après la fin');
+  assert.equal(cancelled, true);
+  assert.deepEqual(calls, ['A'], 'les suivantes ne démarrent pas');
+  assert.equal(entries.length, 1);
+});
+
+test('cancel() répété : chaque clic renvoie, un seul minuteur', async () => {
+  let release; let cancels = 0;
+  const runStatement = () => new Promise((resolve) => { release = () => resolve(ok); });
+  const clock = fakeClock();
+  const run = runStatements([{ text: 'A' }], { runStatement, cancelQuery: async () => { cancels++; }, ...clock });
+  run.cancel();
+  run.cancel();
+  assert.equal(cancels, 2);
+  assert.equal(clock.delays.length, 1);
+  release();
+  await run.promise;
+  assert.equal(clock.active, 0);
+});
+
+test('cancelQuery qui rejette ou lève en synchrone : ignoré', async () => {
+  for (const cancelQuery of [() => Promise.reject(new Error('x')), () => { throw new Error('sync'); }]) {
+    let release;
+    const runStatement = () => new Promise((resolve) => { release = () => resolve(ok); });
+    const clock = fakeClock();
+    const run = runStatements([{ text: 'A' }], { runStatement, cancelQuery, ...clock });
+    assert.doesNotThrow(() => run.cancel());
+    assert.doesNotThrow(() => clock.tick());
+    release();
+    const { cancelled } = await run.promise;
+    assert.equal(cancelled, true);
+  }
 });
 
 test('cancel() après la fin : sans effet', async () => {
@@ -116,12 +187,13 @@ test('panelMessages : une ligne par instruction, erreurs marquées, « Requête 
   assert.equal(panelMessages([ok, bad], false).length, 2);
   const stopped = { index: 2, text: 'SELECT pg_sleep(30)', ok: false, error: { code: 'cancelled', message: 'Requête annulée.' } };
   const lines = panelMessages([ok, stopped], true);
-  assert.equal(lines.length, 3);
-  assert.deepEqual(lines[2], { text: 'Requête annulée.', error: false });
+  // L'instruction annulée n'apparaît qu'une fois, sans être marquée en erreur.
+  assert.equal(lines.length, 2);
+  assert.deepEqual(lines[1], { text: 'SELECT pg_sleep(30) — Requête annulée.', error: false });
   // Annulation arrivée après la fin de l'instruction en cours : la ligne est quand même ajoutée.
   assert.equal(panelMessages([ok], true).at(-1).text, 'Requête annulée.');
-  // Erreur « cancelled » sans drapeau (annulée par le serveur) : ligne ajoutée aussi.
-  assert.equal(panelMessages([stopped], false).at(-1).text, 'Requête annulée.');
+  // Erreur « cancelled » sans drapeau (annulée par le serveur) : même ligne unique.
+  assert.deepEqual(panelMessages([stopped], false), [{ text: 'SELECT pg_sleep(30) — Requête annulée.', error: false }]);
   assert.deepEqual(panelMessages([], false), []);
 });
 
