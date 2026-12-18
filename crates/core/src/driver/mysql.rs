@@ -15,8 +15,8 @@ pub use value::mysql_to_value;
 use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount, SchemaObjects,
-    TableRef, Value,
+    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount,
+    SchemaObjects, TableRef, Value,
 };
 use crate::sql::{
     build_change, count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection,
@@ -240,14 +240,19 @@ impl Driver for MySqlDriver {
             .map_err(query_err)?;
         let table_columns = stmt.columns();
         let binary: Vec<bool> = table_columns.iter().map(value::is_binary).collect();
-        let columns: Vec<Column> = table_columns
+        let mut columns: Vec<Column> = table_columns
             .iter()
             .map(|c| Column {
                 name: c.name_str().into_owned(),
                 type_name: value::type_name(c),
                 editable: !value::is_binary(c) && value::type_name(c) != "vector",
+                kind: value::column_kind(c),
+                enum_values: vec![],
             })
             .collect();
+        if columns.iter().any(|c| c.kind == ColumnKind::Enum) {
+            fill_enum_values(&mut conn, &q.table, &mut columns).await;
+        }
         let projected: Vec<(String, Projection)> = columns
             .iter()
             .zip(&binary)
@@ -363,6 +368,28 @@ impl Driver for MySqlDriver {
             rows: n.unwrap_or(0),
             estimated: false,
         })
+    }
+}
+
+/// Renseigne `enum_values` des colonnes `Enum` d'après `information_schema`.
+/// Échec non bloquant : le filtre retombe alors sur un champ texte.
+async fn fill_enum_values(conn: &mut Conn, t: &TableRef, columns: &mut [Column]) {
+    let found: Vec<(String, String)> = conn
+        .exec(
+            "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
+             AND DATA_TYPE = 'enum'",
+            (t.database.as_deref(), t.name.as_str()),
+        )
+        .await
+        .unwrap_or_default();
+    for (name, column_type) in found {
+        if let Some(c) = columns
+            .iter_mut()
+            .find(|c| c.kind == ColumnKind::Enum && c.name == name)
+        {
+            c.enum_values = value::parse_enum_values(&column_type);
+        }
     }
 }
 

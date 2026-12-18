@@ -658,6 +658,7 @@ mod tests {
             column: "label".into(),
             op: FilterOp::Eq,
             value: "row3".into(),
+            to: String::new(),
         };
         assert_eq!(
             st.count_rows(&sid, table("t"), vec![f]).await.unwrap().rows,

@@ -65,6 +65,11 @@ fn where_clause(
                 d.like_op(),
                 bind(like_pattern(f.op, &f.value))
             ),
+            FilterOp::Between => {
+                let low = bind(f.value.clone());
+                let high = bind(f.to.clone());
+                format!("{col} BETWEEN {low} AND {high}")
+            }
             FilterOp::IsNull => format!("{col} IS NULL"),
             FilterOp::IsNotNull => format!("{col} IS NOT NULL"),
             FilterOp::In => {
@@ -555,7 +560,54 @@ mod tests {
             column: column.into(),
             op,
             value: value.into(),
+            to: String::new(),
         }
+    }
+
+    fn between(column: &str, from: &str, to: &str) -> Filter {
+        Filter {
+            to: to.into(),
+            ..f(column, FilterOp::Between, from)
+        }
+    }
+
+    #[test]
+    fn between_binds_two_numbered_params() {
+        let q = query(
+            Some("public"),
+            None,
+            vec![
+                f("n", FilterOp::Eq, "x"),
+                between("at", "2026-01-01", "2026-12-31 23:59:59"),
+                f("k", FilterOp::Gt, "3"),
+            ],
+        );
+        let b = select_page(&Postgres, &q);
+        assert!(
+            b.sql
+                .contains(r#"WHERE "n" = $1 AND "at" BETWEEN $2 AND $3 AND "k" > $4 LIMIT"#),
+            "{}",
+            b.sql
+        );
+        assert_eq!(
+            b.params,
+            vec![
+                Some("x".into()),
+                Some("2026-01-01".into()),
+                Some("2026-12-31 23:59:59".into()),
+                Some("3".into())
+            ]
+        );
+        let b = count_rows(
+            &MySql,
+            &tref(None, Some("shop")),
+            &[between("id", "1", "9")],
+        );
+        assert_eq!(
+            b.sql,
+            "SELECT COUNT(*) FROM `shop`.`t` WHERE `id` BETWEEN ? AND ?"
+        );
+        assert_eq!(b.params, vec![Some("1".into()), Some("9".into())]);
     }
 
     fn query(schema: Option<&str>, db: Option<&str>, filters: Vec<Filter>) -> PageQuery {
@@ -680,5 +732,10 @@ mod tests {
         assert_eq!(f.op, FilterOp::NotContains);
         let f: Filter = serde_json::from_value(json!({"column":"x","op":"is_null"})).unwrap();
         assert_eq!(f.value, "");
+        assert_eq!(f.to, "");
+        let f: Filter =
+            serde_json::from_value(json!({"column":"x","op":"between","value":"1","to":"5"}))
+                .unwrap();
+        assert_eq!(f, between("x", "1", "5"));
     }
 }

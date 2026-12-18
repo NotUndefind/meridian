@@ -7,8 +7,8 @@ use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, RowCount, Sort, TableRef,
-    Value,
+    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, RowCount, Sort,
+    TableRef, Value,
 };
 use meridian_core::store::SslMode;
 use serde_json::json;
@@ -261,6 +261,7 @@ fn filter(column: &str, op: FilterOp, value: &str) -> Filter {
         column: column.into(),
         op,
         value: value.into(),
+        to: String::new(),
     }
 }
 
@@ -592,4 +593,66 @@ async fn pg_apply_rolls_back_when_row_is_gone() {
     }
     let page = d.page(&by_id(t)).await.unwrap();
     assert_eq!(column_of(&page, "n"), [Value::Text("a".into())]);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_column_kinds_and_enum_values() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let page = d.page(&by_id(table("public", "tricky"))).await.unwrap();
+    let col = |n: &str| page.columns.iter().find(|c| c.name == n).unwrap();
+    use ColumnKind::*;
+    for (name, kind) in [
+        ("id", Number),
+        ("j", Json),
+        ("u", Uuid),
+        ("tags", Array),
+        ("nums", Array),
+        ("big", Number),
+        ("at", Datetime),
+        ("b", Binary),
+        ("m", Enum),
+        ("iv", Other),
+        ("e", Text),
+        ("f", Number),
+        ("order", Text),
+    ] {
+        assert_eq!(col(name).kind, kind, "{name}");
+    }
+    assert_eq!(col("m").enum_values, ["ok", "ko"]);
+    assert!(col("e").enum_values.is_empty());
+
+    common::pg_batch(
+        "DROP TABLE IF EXISTS edit_kinds; DROP DOMAIN IF EXISTS d_mood; \
+         CREATE DOMAIN d_mood AS mood; \
+         CREATE TABLE edit_kinds (id int PRIMARY KEY, d date, ok bool, t time, dm d_mood); \
+         INSERT INTO edit_kinds VALUES (1, '2026-01-01', true, '10:00', 'ko'), \
+           (2, '2026-02-01', false, '11:00', 'ok'), (3, '2026-03-01', NULL, NULL, NULL)",
+    )
+    .await;
+    let t = table("public", "edit_kinds");
+    let page = d.page(&by_id(t.clone())).await.unwrap();
+    let kinds: Vec<_> = page.columns.iter().map(|c| c.kind).collect();
+    assert_eq!(kinds, [Number, Date, Bool, Time, Enum]);
+    assert_eq!(page.columns[4].enum_values, ["ok", "ko"]);
+
+    let between = Filter {
+        to: "2026-02-15".into(),
+        ..filter("d", FilterOp::Between, "2026-01-01")
+    };
+    let mut q = by_id(t.clone());
+    q.filters = vec![between.clone()];
+    assert_eq!(
+        column_of(&d.page(&q).await.unwrap(), "id"),
+        [Value::Int(1), Value::Int(2)]
+    );
+    assert_eq!(d.count(&t, &[between]).await.unwrap().rows, 2);
+    let at = Filter {
+        to: "2026-01-02 03:04:05".into(),
+        ..filter("at", FilterOp::Between, "2026-01-02 03:04:05")
+    };
+    assert_eq!(filtered_ids(&d, vec![at]).await, [Value::Int(1)]);
+    q.filters = vec![filter("ok", FilterOp::Eq, "0")];
+    assert_eq!(column_of(&d.page(&q).await.unwrap(), "id"), [Value::Int(2)]);
 }

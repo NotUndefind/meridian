@@ -2,8 +2,8 @@ use meridian_core::driver::sqlite::SqliteDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, DbObject, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, RowCount, TableRef,
-    Value,
+    Assign, Change, ColumnKind, DbObject, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
+    RowCount, TableRef, Value,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -173,6 +173,7 @@ fn flt(column: &str, op: FilterOp, value: &str) -> Filter {
         column: column.into(),
         op,
         value: value.into(),
+        to: String::new(),
     }
 }
 
@@ -349,4 +350,40 @@ async fn apply_sets_null_and_empty_string() {
 async fn apply_empty_is_ok() {
     let (_dir, drv) = edit_fixture();
     drv.apply(&table("t"), &[]).await.unwrap();
+}
+
+#[tokio::test]
+async fn column_kinds_follow_affinity_and_between_filters() {
+    let (_dir, drv) = fixture(
+        "CREATE TABLE k(id INTEGER, price REAL, ok BOOLEAN, d DATE, at DATETIME, t TIME, b BLOB, s VARCHAR(9), x);
+         INSERT INTO k VALUES (1, 1.5, 1, '2026-01-01', '2026-01-01 10:00:00', '10:00:00', x'00', 'a', 1),
+                              (2, 2.5, 0, '2026-02-01', '2026-02-01 10:00:00', '11:00:00', NULL, 'b', 2),
+                              (3, 3.5, 1, '2026-03-01', '2026-03-01 10:00:00', '12:00:00', NULL, 'c', 3);",
+    );
+    let p = drv.page(&q("k", 0, 10)).await.unwrap();
+    let kinds: Vec<ColumnKind> = p.columns.iter().map(|c| c.kind).collect();
+    use ColumnKind::*;
+    assert_eq!(
+        kinds,
+        [Number, Number, Bool, Date, Datetime, Time, Binary, Text, Text]
+    );
+    let between = |column: &str, from: &str, to: &str| Filter {
+        to: to.into(),
+        ..flt(column, FilterOp::Between, from)
+    };
+    let mut query = q("k", 0, 10);
+    query.filters = vec![between("d", "2026-01-15", "2026-03-01")];
+    let ids: Vec<Value> = drv
+        .page(&query)
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
+    assert_eq!(ids, [Value::Int(2), Value::Int(3)]);
+    let f = [between("at", "2026-01-01 10:00:00", "2026-02-01 10:00:00")];
+    assert_eq!(drv.count(&table("k"), &f).await.unwrap().rows, 2);
+    let f = [flt("ok", FilterOp::Eq, "0")];
+    assert_eq!(drv.count(&table("k"), &f).await.unwrap().rows, 1);
 }

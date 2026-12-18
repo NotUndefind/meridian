@@ -6,8 +6,8 @@ use meridian_core::driver::mysql::MySqlDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, RowCount, Sort, TableRef,
-    Value,
+    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, RowCount, Sort,
+    TableRef, Value,
 };
 use meridian_core::store::{ConnectionConfig, SslMode};
 use serde_json::json;
@@ -285,6 +285,7 @@ fn filter(column: &str, op: FilterOp, value: &str) -> Filter {
         column: column.into(),
         op,
         value: value.into(),
+        to: String::new(),
     }
 }
 
@@ -518,6 +519,74 @@ async fn mysql_insert_default_values() {
         assert_eq!(
             column_values(&d, t, "n").await,
             [Value::Text("x".into())],
+            "{server}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_column_kinds_enum_values_and_between() {
+    use ColumnKind::*;
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let page = d.page(&by_id(tricky(), 300)).await.unwrap();
+        let col = |n: &str| page.columns.iter().find(|c| c.name == n).unwrap();
+        // MariaDB : JSON est un alias de LONGTEXT.
+        let json = if server == "mysql" { Json } else { Text };
+        for (name, kind) in [
+            ("id", Number),
+            ("ubig", Number),
+            ("dec_", Number),
+            ("j", json),
+            ("b", Binary),
+            ("at", Datetime),
+            ("t", Time),
+            ("d", Date),
+            ("e", Enum),
+            ("s", Text),
+            ("flag", Bool),
+            ("order", Text),
+        ] {
+            assert_eq!(col(name).kind, kind, "{server} {name}");
+        }
+        assert_eq!(col("e").enum_values, ["ok", "ko"], "{server}");
+
+        let between = |column: &str, from: &str, to: &str| Filter {
+            to: to.into(),
+            ..filter(column, FilterOp::Between, from)
+        };
+        for f in [
+            between("d", "2026-01-01", "2026-01-31"),
+            between("at", "2026-01-02 00:00:00", "2026-01-02 23:59:59"),
+            between("dec_", "1", "1e30"),
+            filter("flag", FilterOp::Eq, "1"),
+        ] {
+            assert_eq!(
+                ids_of(&d, tricky(), vec![f.clone()]).await,
+                [Value::Int(1)],
+                "{server} {f:?}"
+            );
+        }
+        assert_eq!(
+            d.count(&tricky(), &[between("d", "2027-01-01", "2027-12-31")])
+                .await
+                .unwrap()
+                .rows,
+            0,
+            "{server}"
+        );
+
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS edit_enum; \
+             CREATE TABLE edit_enum (id INT PRIMARY KEY, q ENUM('it''s','a,b','z'))",
+        )
+        .await;
+        let page = d.page(&by_id(edit_table("edit_enum"), 10)).await.unwrap();
+        assert_eq!(
+            page.columns[1].enum_values,
+            ["it's", "a,b", "z"],
             "{server}"
         );
     }

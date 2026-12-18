@@ -13,8 +13,8 @@ use tokio_postgres::{Client, NoTls};
 use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount, SchemaObjects,
-    TableRef, Value,
+    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount,
+    SchemaObjects, TableRef, Value,
 };
 use crate::sql::{
     build_change, count_rows, qualified_table, select_page_projected, Built, Dialect, Postgres,
@@ -416,6 +416,8 @@ impl Driver for PostgresDriver {
                 name: c.name().to_string(),
                 type_name: type_name(c.type_()),
                 editable: is_editable(c.type_()),
+                kind: column_kind(c.type_()),
+                enum_values: enum_values(c.type_()),
             })
             .collect();
         let projected: Vec<(String, Projection)> = columns
@@ -582,6 +584,41 @@ fn base_type(ty: &Type) -> &Type {
 
 fn is_bytea(ty: &Type) -> bool {
     *base_type(ty) == Type::BYTEA
+}
+
+/// Famille de type (domaines déroulés).
+fn column_kind(ty: &Type) -> ColumnKind {
+    let ty = base_type(ty);
+    match ty.kind() {
+        Kind::Enum(_) => return ColumnKind::Enum,
+        Kind::Array(_) => return ColumnKind::Array,
+        _ => {}
+    }
+    if is_text_like(ty) {
+        return ColumnKind::Text;
+    }
+    if ty.schema() != "pg_catalog" {
+        return ColumnKind::Other;
+    }
+    match ty.name() {
+        "bool" => ColumnKind::Bool,
+        "int2" | "int4" | "int8" | "oid" | "float4" | "float8" | "numeric" => ColumnKind::Number,
+        "date" => ColumnKind::Date,
+        "timestamp" | "timestamptz" => ColumnKind::Datetime,
+        "time" | "timetz" => ColumnKind::Time,
+        "uuid" => ColumnKind::Uuid,
+        "json" | "jsonb" => ColumnKind::Json,
+        "bytea" => ColumnKind::Binary,
+        _ => ColumnKind::Other,
+    }
+}
+
+/// Valeurs d'un enum (domaine déroulé), dans l'ordre `enumsortorder`.
+fn enum_values(ty: &Type) -> Vec<String> {
+    match base_type(ty).kind() {
+        Kind::Enum(values) => values.clone(),
+        _ => vec![],
+    }
 }
 
 /// Nom affiché : `int4`, `text[]`…
@@ -756,6 +793,60 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio_postgres::types::Type;
+
+    #[test]
+    fn column_kind_by_type() {
+        use ColumnKind::*;
+        for (ty, kind) in [
+            (Type::INT2, Number),
+            (Type::INT8, Number),
+            (Type::FLOAT8, Number),
+            (Type::NUMERIC, Number),
+            (Type::BOOL, Bool),
+            (Type::DATE, Date),
+            (Type::TIMESTAMP, Datetime),
+            (Type::TIMESTAMPTZ, Datetime),
+            (Type::TIME, Time),
+            (Type::TIMETZ, Time),
+            (Type::UUID, Uuid),
+            (Type::JSONB, Json),
+            (Type::TEXT, Text),
+            (Type::VARCHAR, Text),
+            (Type::BYTEA, Binary),
+            (Type::TEXT_ARRAY, Array),
+            (Type::INTERVAL, Other),
+        ] {
+            assert_eq!(column_kind(&ty), kind, "{ty}");
+        }
+    }
+
+    #[test]
+    fn enum_kind_and_values_through_domains() {
+        let mood = Type::new(
+            "mood".into(),
+            90001,
+            Kind::Enum(vec!["ok".into(), "ko".into()]),
+            "public".into(),
+        );
+        let wrapped = Type::new(
+            "d_mood".into(),
+            90002,
+            Kind::Domain(mood.clone()),
+            "public".into(),
+        );
+        for ty in [&mood, &wrapped] {
+            assert_eq!(column_kind(ty), ColumnKind::Enum);
+            assert_eq!(enum_values(ty), ["ok", "ko"]);
+        }
+        let email = Type::new(
+            "email".into(),
+            90003,
+            Kind::Domain(Type::TEXT),
+            "public".into(),
+        );
+        assert_eq!(column_kind(&email), ColumnKind::Text);
+        assert!(enum_values(&Type::TEXT).is_empty());
+    }
 
     #[test]
     fn pg_scalars() {

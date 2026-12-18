@@ -9,8 +9,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use super::{row_gone_error, Driver};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount, SchemaObjects,
-    TableRef, Value,
+    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, RowCount,
+    SchemaObjects, TableRef, Value,
 };
 use crate::sql::{build_change, count_rows, select_page, Dialect, Sqlite};
 
@@ -159,9 +159,12 @@ impl Driver for SqliteDriver {
                 .iter()
                 .map(|c| {
                     let type_name = c.decl_type().unwrap_or("").to_string();
+                    let lower = type_name.to_lowercase();
                     Column {
                         name: c.name().to_string(),
-                        editable: !type_name.to_lowercase().contains("blob"),
+                        editable: !lower.contains("blob"),
+                        kind: sqlite_kind(&lower),
+                        enum_values: vec![],
                         type_name,
                     }
                 })
@@ -282,6 +285,36 @@ fn convert(v: ValueRef<'_>, declared: &str) -> Value {
     }
 }
 
+/// Famille d'une colonne selon son type déclaré (règles d'affinité SQLite,
+/// affinées pour les dates et booléens) ; `declared` est en minuscules.
+fn sqlite_kind(declared: &str) -> ColumnKind {
+    let has = |needle: &str| declared.contains(needle);
+    if has("bool") {
+        ColumnKind::Bool
+    } else if has("datetime") || has("timestamp") {
+        ColumnKind::Datetime
+    } else if has("date") {
+        ColumnKind::Date
+    } else if has("time") {
+        ColumnKind::Time
+    } else if has("json") {
+        ColumnKind::Json
+    } else if has("int") {
+        ColumnKind::Number
+    } else if has("char") || has("clob") || has("text") {
+        ColumnKind::Text
+    } else if has("blob") {
+        ColumnKind::Binary
+    } else if ["real", "floa", "doub", "numeric", "decimal"]
+        .iter()
+        .any(|n| has(n))
+    {
+        ColumnKind::Number
+    } else {
+        ColumnKind::Text
+    }
+}
+
 fn convert_text(text: &str, declared: &str) -> Value {
     if declared.contains("json") {
         if let Ok(json) = serde_json::from_str(text) {
@@ -301,6 +334,34 @@ fn convert_text(text: &str, declared: &str) -> Value {
 mod tests {
     use super::*;
     use crate::model::{PageQuery, TableRef};
+
+    #[test]
+    fn kind_follows_declared_type_affinity() {
+        use ColumnKind::*;
+        for (declared, kind) in [
+            ("integer", Number),
+            ("bigint", Number),
+            ("unsigned big int", Number),
+            ("real", Number),
+            ("double precision", Number),
+            ("float", Number),
+            ("numeric(10,2)", Number),
+            ("decimal", Number),
+            ("bool", Bool),
+            ("boolean", Bool),
+            ("date", Date),
+            ("datetime", Datetime),
+            ("timestamp", Datetime),
+            ("time", Time),
+            ("blob", Binary),
+            ("json", Json),
+            ("text", Text),
+            ("varchar(20)", Text),
+            ("", Text),
+        ] {
+            assert_eq!(sqlite_kind(declared), kind, "{declared:?}");
+        }
+    }
 
     fn table(name: &str) -> TableRef {
         TableRef {
