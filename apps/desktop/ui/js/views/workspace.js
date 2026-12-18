@@ -132,6 +132,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
         const n = draft.newRows.length;
         if (n !== newCount) { newCount = n; selection.clear(); }
         entry.grid.refresh();
+        if (!n) selectFirstRow(); // nouvelles lignes jetées : l'inspecteur retrouve la première ligne
         refreshInspector();
       });
       syncToolbar();
