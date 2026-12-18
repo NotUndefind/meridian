@@ -4,5 +4,6 @@ pub mod model;
 pub mod secrets;
 pub mod session;
 pub mod sql;
+pub mod ssh;
 pub mod store;
 pub mod url;
