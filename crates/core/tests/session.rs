@@ -219,3 +219,30 @@ async fn silent_ssh_server_times_out() {
     }
     assert!(start.elapsed() < Duration::from_secs(3));
 }
+
+#[tokio::test]
+async fn close_stops_running_statements_of_the_session() {
+    let (_dir, path) = fixture_path();
+    let m = SessionManager::new();
+    let id = m
+        .open(&sqlite_cfg(&path), Credentials::default(), &keys())
+        .await
+        .unwrap();
+    let driver = m.driver(&id).await.unwrap();
+    let running = tokio::spawn(async move {
+        let ch = meridian_core::model::QueryChannel {
+            id: "q1".into(),
+            database: None,
+        };
+        let slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
+                    SELECT count(*) FROM n";
+        driver.run(&ch, slow, 1000).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    m.close(&id).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(1), running)
+        .await
+        .expect("la requête doit s'arrêter avec la session")
+        .unwrap();
+    assert_eq!(outcome.unwrap_err(), CoreError::Cancelled);
+}

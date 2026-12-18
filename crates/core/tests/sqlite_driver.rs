@@ -528,3 +528,61 @@ async fn close_channel_interrupts_a_running_statement() {
     assert_eq!(running.await.unwrap(), Err(CoreError::Cancelled));
     assert!(t0.elapsed() < std::time::Duration::from_secs(1));
 }
+
+#[tokio::test]
+async fn run_refuses_several_statements_without_running_any() {
+    let (_d, drv) = fixture("CREATE TABLE t(x);");
+    let err = drv
+        .run(
+            &ch("q1"),
+            "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+            1000,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        CoreError::Query(
+            "Une seule instruction à la fois : le texte contient plusieurs instructions.".into()
+        )
+    );
+    let n = drv
+        .run(&ch("q1"), "SELECT count(*) FROM t", 1000)
+        .await
+        .unwrap();
+    assert_eq!(n.rows[0][0], Value::Int(0));
+}
+
+#[tokio::test]
+async fn run_accepts_a_trailing_comment_or_blank() {
+    let (_d, drv) = fixture("CREATE TABLE t(x);");
+    for sql in ["SELECT 1; -- fin", "SELECT 1 /* fin */", "SELECT 1;  \n"] {
+        let r = drv.run(&ch("q1"), sql, 1000).await.unwrap();
+        assert_eq!(r.rows[0][0], Value::Int(1), "{sql:?}");
+    }
+}
+
+#[tokio::test]
+async fn close_all_channels_interrupts_every_channel() {
+    let (_d, drv) = fixture("CREATE TABLE t(x);");
+    let drv = std::sync::Arc::new(drv);
+    let slow =
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n";
+    let spawn = |id: &'static str| {
+        let d = drv.clone();
+        tokio::spawn(async move { d.run(&ch(id), slow, 1000).await })
+    };
+    let (a, b) = (spawn("q1"), spawn("q2"));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drv.close_all_channels().await;
+    for running in [a, b] {
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), running)
+            .await
+            .expect("chaque canal doit s'arrêter")
+            .unwrap();
+        assert_eq!(outcome, Err(CoreError::Cancelled));
+    }
+    // Un canal fermé est rouvert au prochain run.
+    let r = drv.run(&ch("q1"), "SELECT 1", 1000).await.unwrap();
+    assert_eq!(r.rows[0][0], Value::Int(1));
+}

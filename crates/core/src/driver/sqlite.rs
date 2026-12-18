@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ErrorCode, InterruptHandle, OpenFlags};
+use rusqlite::{Batch, Connection, ErrorCode, InterruptHandle, OpenFlags, Statement};
 
 use super::{row_gone_error, Driver};
 use crate::error::{CoreError, Result};
@@ -310,7 +310,7 @@ impl Driver for SqliteDriver {
         let channel = self.channel(&ch.id).await?;
         let sql = sql.to_string();
         run_blocking(&channel.conn, move |conn| {
-            let mut stmt = conn.prepare(&sql).map_err(run_err)?;
+            let mut stmt = prepare_single(conn, &sql)?;
             let columns: Vec<Column> = stmt
                 .columns()
                 .iter()
@@ -380,6 +380,34 @@ impl Driver for SqliteDriver {
         if let Some(channel) = channel {
             channel.interrupt.interrupt();
         }
+    }
+
+    async fn close_all_channels(&self) {
+        let channels: Vec<_> = self.lock_channels().drain().map(|(_, c)| c).collect();
+        for channel in channels {
+            channel.interrupt.interrupt();
+        }
+    }
+}
+
+/// Prépare la seule instruction de `sql`. `prepare` ne compile que la première
+/// et ignorerait la suite sans rien dire : une suite qui n'est pas faite que de
+/// blancs ou de commentaires est refusée, sans rien exécuter.
+fn prepare_single<'conn>(conn: &'conn Connection, sql: &str) -> Result<Statement<'conn>> {
+    let mut batch = Batch::new(conn, sql);
+    let stmt = match batch.next().map_err(run_err)? {
+        Some(stmt) => stmt,
+        // Rien que des commentaires : comportement de `prepare`.
+        None => return conn.prepare(sql).map_err(run_err),
+    };
+    match batch.next() {
+        Ok(None) => Ok(stmt),
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
+            Err(CoreError::Cancelled)
+        }
+        _ => Err(CoreError::Query(
+            "Une seule instruction à la fois : le texte contient plusieurs instructions.".into(),
+        )),
     }
 }
 

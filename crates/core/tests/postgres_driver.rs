@@ -788,6 +788,16 @@ async fn pg_cancel_interrupts_and_channel_survives() {
 
 #[tokio::test]
 #[ignore = "docker"]
+async fn pg_cancel_over_ssl_interrupts_and_channel_survives() {
+    let _g = BACKENDS.read().await;
+    let (mut cfg, pw) = common::pg_config();
+    cfg.ssl = SslMode::NoVerify;
+    let d = PostgresDriver::connect(&cfg, pw, None).await.unwrap();
+    common::pg_cancel_scenario(std::sync::Arc::new(d)).await;
+}
+
+#[tokio::test]
+#[ignore = "docker"]
 async fn pg_cancel_without_running_statement_is_noop() {
     let _g = BACKENDS.read().await;
     let d = driver().await;
@@ -813,7 +823,7 @@ async fn pg_close_channel_interrupts_running_statement() {
         .await
         .expect("run doit s'arrêter après close_channel")
         .unwrap();
-    assert!(outcome.is_err(), "{outcome:?}");
+    assert!(matches!(outcome, Err(CoreError::Cancelled)), "{outcome:?}");
     // Un canal fermé est rouvert au prochain run.
     let r = d.run(&ch("q"), "SELECT 1", 1000).await.unwrap();
     assert_eq!(r.rows[0][0], Value::Int(1));

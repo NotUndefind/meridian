@@ -37,6 +37,9 @@ pub trait Driver: Send + Sync {
     async fn cancel(&self, channel_id: &str) -> Result<()>;
     /// Ferme la connexion du canal ; sans effet si elle n'existe pas.
     async fn close_channel(&self, channel_id: &str);
+    /// Ferme tous les canaux (fermeture de session) : chaque instruction en cours
+    /// est interrompue, comme avec `close_channel`.
+    async fn close_all_channels(&self);
 }
 
 /// Message commun quand une ligne visée n'est pas trouvée.

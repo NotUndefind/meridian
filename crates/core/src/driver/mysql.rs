@@ -177,11 +177,13 @@ impl MySqlDriver {
     }
 
     /// Canal `ch`, ouvert au premier appel (avec `USE` de sa base) ; rouvert si
-    /// la base demandée a changé.
+    /// la base demandée a changé ou si la connexion ne répond plus (`wait_timeout`…).
     async fn channel(&self, ch: &QueryChannel) -> Result<Arc<MyChannel>> {
         let existing = self.lock_channels().get(&ch.id).cloned();
         if let Some(c) = existing.filter(|c| c.database == ch.database) {
-            return Ok(c);
+            if c.conn.lock().await.ping().await.is_ok() {
+                return Ok(c);
+            }
         }
         let mut conn = self.bounded(Conn::new(self.opts.clone())).await?;
         if let Some(db) = &ch.database {
@@ -212,7 +214,21 @@ impl MySqlDriver {
     async fn kill_running(&self, channel: &MyChannel) -> Result<()> {
         // Posé avant l'envoi : `run` le lit quand l'instruction se termine.
         channel.cancel_requested.store(true, Ordering::SeqCst);
-        let mut conn = self.conn().await?;
+        let mut conn = match self.conn().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                channel.cancel_requested.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+        // L'instruction a pu se terminer pendant l'attente d'une connexion
+        // (`conn` libre, ou drapeau remis à faux par le `run` suivant) : un KILL
+        // tardif viserait alors une autre instruction.
+        let still_running = channel.conn.try_lock().is_err();
+        if !still_running || !channel.cancel_requested.load(Ordering::SeqCst) {
+            channel.cancel_requested.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
         conn.query_drop(format!("KILL QUERY {}", channel.conn_id))
             .await
             .map_err(query_err)
@@ -480,13 +496,10 @@ impl Driver for MySqlDriver {
         channel.cancel_requested.store(false, Ordering::SeqCst);
         let started = Instant::now();
         let outcome = run_statement(&mut conn, sql, max_rows as usize).await;
-        let cancelled = channel.cancel_requested.load(Ordering::SeqCst);
+        let cancel_requested = channel.cancel_requested.load(Ordering::SeqCst);
         drop(conn);
         match outcome {
-            _ if cancelled => Err(CoreError::Cancelled),
-            Err(mysql_async::Error::Server(s)) if s.code == QUERY_INTERRUPTED => {
-                Err(CoreError::Cancelled)
-            }
+            _ if was_interrupted(&outcome, sql, cancel_requested) => Err(CoreError::Cancelled),
             Err(e @ mysql_async::Error::Server(_)) => Err(query_err(e)),
             // Erreur hors serveur (connexion perdue…) : le canal sera rouvert.
             Err(e) => {
@@ -523,6 +536,16 @@ impl Driver for MySqlDriver {
         }
     }
 
+    async fn close_all_channels(&self) {
+        let channels: Vec<_> = self.lock_channels().drain().map(|(_, c)| c).collect();
+        for c in channels {
+            if c.conn.try_lock().is_err() {
+                // Échec ignoré, comme dans `close_channel`.
+                let _ = self.kill_running(&c).await;
+            }
+        }
+    }
+
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
         // Pris avant la connexion : un comptage en attente n'occupe pas le pool.
         let _slot = self
@@ -540,6 +563,25 @@ impl Driver for MySqlDriver {
             rows: n.unwrap_or(0),
             estimated: false,
         })
+    }
+}
+
+/// L'instruction a-t-elle été interrompue ? Erreur 1317, ou `SLEEP` qui renvoie 1
+/// alors qu'une annulation a été demandée. Une instruction terminée normalement
+/// reste un succès même si un KILL tardif a posé le drapeau.
+fn was_interrupted(
+    outcome: &std::result::Result<QueryResult, mysql_async::Error>,
+    sql: &str,
+    cancel_requested: bool,
+) -> bool {
+    match outcome {
+        Err(mysql_async::Error::Server(s)) => s.code == QUERY_INTERRUPTED,
+        Err(_) => false,
+        Ok(r) => {
+            cancel_requested
+                && r.rows == [vec![Value::Int(1)]]
+                && sql.to_ascii_lowercase().contains("sleep(")
+        }
     }
 }
 
@@ -646,6 +688,60 @@ fn preview_cell(len: Option<mysql_async::Value>, hex: Option<mysql_async::Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one_cell(v: Value) -> std::result::Result<QueryResult, mysql_async::Error> {
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![vec![v]],
+            total_rows: 1,
+            affected: None,
+            elapsed_ms: 0,
+        })
+    }
+
+    fn server_error(code: u16) -> std::result::Result<QueryResult, mysql_async::Error> {
+        Err(mysql_async::Error::Server(mysql_async::ServerError {
+            code,
+            message: "x".into(),
+            state: "HY000".into(),
+        }))
+    }
+
+    #[test]
+    fn late_kill_does_not_turn_a_success_into_a_cancel() {
+        // Instruction réussie, drapeau posé par un KILL arrivé trop tard.
+        assert!(!was_interrupted(
+            &one_cell(Value::Int(1)),
+            "INSERT INTO t VALUES (1)",
+            true
+        ));
+        assert!(!was_interrupted(
+            &one_cell(Value::Int(0)),
+            "SELECT SLEEP(1)",
+            true
+        ));
+        assert!(!was_interrupted(&server_error(1064), "SELEC 1", true));
+    }
+
+    #[test]
+    fn interrupted_statement_is_cancelled() {
+        assert!(was_interrupted(
+            &server_error(QUERY_INTERRUPTED),
+            "SELECT 1",
+            false
+        ));
+        assert!(was_interrupted(
+            &one_cell(Value::Int(1)),
+            "SELECT SLEEP(30)",
+            true
+        ));
+        // Sans demande d'annulation, un `SLEEP` qui renvoie 1 reste un résultat.
+        assert!(!was_interrupted(
+            &one_cell(Value::Int(1)),
+            "SELECT SLEEP(30)",
+            false
+        ));
+    }
 
     #[tokio::test]
     async fn silent_server_times_out_naming_host_and_port() {

@@ -822,7 +822,10 @@ async fn mysql_close_channel_interrupts_running_statement() {
             .await
             .expect("run doit s'arrêter après close_channel")
             .unwrap();
-        assert!(outcome.is_err(), "{server} : {outcome:?}");
+        assert!(
+            matches!(outcome, Err(CoreError::Cancelled)),
+            "{server} : {outcome:?}"
+        );
         // Un canal fermé est rouvert au prochain run.
         assert_eq!(
             first_cell(&d, &ch("q"), "SELECT 1").await,
@@ -830,5 +833,27 @@ async fn mysql_close_channel_interrupts_running_statement() {
             "{server}"
         );
         d.close_channel("absent").await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_dropped_channel_connection_is_reopened() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let id = first_cell(&d, &ch("q"), "SELECT CONNECTION_ID()").await;
+        let Value::Int(id) = id else {
+            panic!("{server} : identifiant inattendu {id:?}")
+        };
+        // Simule un `wait_timeout` : le serveur coupe la connexion du canal.
+        d.run(&ch("autre"), &format!("KILL {id}"), 1000)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            first_cell(&d, &ch("q"), "SELECT 1").await,
+            Value::Int(1),
+            "{server}"
+        );
     }
 }

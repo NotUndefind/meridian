@@ -33,7 +33,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Au-delà de ce nombre de lignes estimé, `count` renvoie l'estimation du moteur.
 const ESTIMATE_THRESHOLD: f64 = 1_000_000.0;
 /// Octets montrés dans l'aperçu d'un `bytea` d'un résultat SQL.
-const RESULT_PREVIEW_BYTES: usize = 16;
+const RESULT_PREVIEW_BYTES: usize = 32;
 
 pub struct PostgresDriver {
     /// Paramètres de connexion, sans la base (choisie à chaque client).
@@ -663,6 +663,16 @@ impl Driver for PostgresDriver {
         }
     }
 
+    async fn close_all_channels(&self) {
+        let channels: Vec<_> = self.lock_channels().drain().map(|(_, c)| c).collect();
+        for c in channels {
+            if c.client.try_lock().is_err() {
+                // Échec ignoré, comme dans `close_channel`.
+                let _ = self.cancel_running(&c).await;
+            }
+        }
+    }
+
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
         let client = self.client_for(t, Purpose::Count).await?;
         if filters.is_empty() {
@@ -1214,12 +1224,12 @@ mod tests {
     }
 
     #[test]
-    fn bytea_preview_keeps_16_bytes() {
+    fn bytea_preview_keeps_32_bytes() {
         assert_eq!(
             bytea_value(&format!("\\x{}", "ab".repeat(40))),
             Value::Bytes {
                 len: 40,
-                preview_hex: "ab".repeat(16)
+                preview_hex: "ab".repeat(32)
             }
         );
         assert!(matches!(bytea_value("abc"), Value::Unknown { .. }));
