@@ -70,3 +70,21 @@ test('INSERT refuse le binaire et les tableaux', () => {
   assert.throws(() => toInsertSQL('sqlite', { name: 't' }, cols, [[I('1'), { t: 'Bytes', v: { len: 1 } }]]), /Binaire ou tableau/);
   assert.throws(() => toInsertSQL('postgres', { name: 't' }, cols, [[I('1'), { t: 'Array', v: [] }]]), /Binaire ou tableau/);
 });
+
+test('TSV : Unknown et tableaux longs copiés sans troncature', () => {
+  const long = 'x'.repeat(600);
+  assert.equal(toTSV([{ name: 'a' }], [[{ t: 'Unknown', v: { text: long } }]]), long);
+  assert.equal(toTSV([{ name: 'a' }], [[{ t: 'Array', v: [T(long)] }]]), `[${long}]`);
+});
+
+test('INSERT mysql double les backticks des identifiants', () => {
+  assert.equal(
+    toInsertSQL('mysql', { database: null, schema: null, name: 'a`b' }, [{ name: 'c`d' }], [[I('1')]]),
+    'INSERT INTO `a``b` (`c``d`) VALUES (1);',
+  );
+});
+
+test('JSON : Decimal à plus de 15 chiffres reste une chaîne', () => {
+  const out = JSON.parse(toJSON([{ name: 'd' }], [[{ t: 'Decimal', v: '1234567890.123456789' }]]));
+  assert.deepEqual(out, [{ d: '1234567890.123456789' }]);
+});

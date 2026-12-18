@@ -1,5 +1,5 @@
 // Formats de copie d'une sélection (TSV, CSV, JSON, INSERT). Pur, sans DOM.
-import { formatCell } from './format.js';
+import { plainText } from './format.js';
 
 /** Texte brut d'une valeur non nulle. */
 function text(value) {
@@ -7,7 +7,7 @@ function text(value) {
     case 'Json': return JSON.stringify(value.v);
     case 'Bytes':
     case 'Array':
-    case 'Unknown': return formatCell(value).text;
+    case 'Unknown': return plainText(value);
     default: return String(value.v); // Int, Decimal, Text, Date, Time, Timestamp, Uuid, Bool, Float
   }
 }
