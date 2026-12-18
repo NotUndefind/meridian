@@ -1,5 +1,7 @@
 // Espace de travail d'une session : sidebar, onglets, grille de l'onglet actif, barre d'état.
-// Chaque onglet : barre d'outils (Filtrer, inspecteur), barre de filtres, grille et inspecteur de ligne.
+// Chaque onglet : barre d'outils (+ Ligne, Filtrer, inspecteur), barre de filtres, grille et inspecteur de ligne,
+// brouillon d'édition (créé quand la clé primaire et les colonnes sont connues ; lecture seule jusque-là).
+// ⌘S envoie le brouillon, ⌘Z (hors champ de saisie) le jette ; tri, filtres, fermeture et déconnexion le protègent.
 
 import { api, errorMessage } from '../api.js';
 import { h, fill, toast, button } from '../ui.js';
@@ -14,6 +16,13 @@ import { createInspector } from './inspector.js';
 import { openMenu } from './menu.js';
 import { createSelection } from '../selection-model.js';
 import { extractSelection, selectionText, COPY_FORMATS } from '../selection-copy.js';
+import { createDraft, normalizeInput, valueToText } from '../draft-model.js';
+import { formatCell } from '../format.js';
+import {
+  displayRow, tableRect, rowsInRect, readOnlyReason, draftDisplay, editorText, needsTextarea,
+  shortcut, isTextField, saveDraft, guardDraft, savedText,
+} from '../editing.js';
+import { confirmDiscard } from './confirm-sheet.js';
 import { createStatusbar } from './statusbar.js';
 import { pickDatabase } from '../sidebar-model.js';
 import { createErrorGate } from '../error-gate.js';
@@ -29,8 +38,13 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   const objects = new Map(); // key → objet de la sidebar
 
   const sidebar = createSidebar({ connection, onOpen: (o) => tabs.open({ key: o.key, title: o.name, kind: o.kind }), onDisconnect: disconnect, onSelectDatabase: (db) => loadObjects(db) });
-  const tabBar = createTabBar({ onActivate: (key) => tabs.activate(key), onClose: (key) => tabs.close(key) });
-  const statusbar = createStatusbar({ connection });
+  const tabBar = createTabBar({ onActivate: (key) => tabs.activate(key), onClose: (key) => closeTab(key) });
+  const activeEntry = () => (tabs.active ? grids.get(tabs.active.key) : undefined);
+  const statusbar = createStatusbar({
+    connection,
+    onSave: () => save(activeEntry()),
+    onDiscard: () => activeEntry()?.draft?.discard(),
+  });
   const stage = h('div', { class: 'ws-stage' });
   const empty = h('div', { class: 'empty ws-empty' },
     h('p', { class: 'empty-title' }, 'Aucune table ouverte'),
@@ -50,13 +64,16 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       onError: showError,
     });
     const selection = createSelection();
-    const entry = { table, model, selection, primaryKey: [] };
+    const entry = { table, kind: o.kind, model, selection, primaryKey: [], draft: null, saving: false };
+    let primaryKeyKnown = o.kind !== 'table'; // vue : jamais éditable, pas d'appel
 
+    const addButton = button('+ Ligne', { size: 'sm', onClick: () => addRow(entry) });
     const filterButton = button('Filtrer', { size: 'sm', attrs: { title: 'Filtrer (⌘F)' } });
     const inspectorButton = button('◫', { size: 'sm', attrs: { title: 'Inspecteur de ligne', 'aria-pressed': 'false' } });
     entry.filterBar = createFilterBar({
       columns: () => model.columns,
-      onApply: (filters) => {
+      onApply: async (filters) => {
+        if (!(await guardDraft(entry.draft, confirmDiscard))) return;
         filterButton.textContent = filters.length ? `Filtrer (${filters.length})` : 'Filtrer';
         filterButton.classList.toggle('is-active', filters.length > 0);
         selection.clear();
@@ -70,19 +87,48 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       inspectorButton.setAttribute('aria-pressed', String(!entry.inspector.el.hidden));
       refreshInspector();
     });
-    entry.grid = createGrid({ model, selection, onError: showError, onContextMenu: (e) => openCopyMenu(entry, e) });
+    entry.grid = createGrid({
+      model, selection, kind: o.kind, draft: () => entry.draft, onError: showError,
+      onContextMenu: (e) => openCellMenu(entry, e),
+      onDelete: () => deleteRows(entry),
+      beforeSort: () => guardDraft(entry.draft, confirmDiscard),
+    });
 
     function refreshInspector() {
-      if (entry.inspector.el.hidden) return;
-      const row = selection.anchorRow;
-      const values = row == null ? undefined : model.rowAt(row);
-      entry.inspector.show(values ? { columns: model.columns, values, canEdit: () => false } : null);
+      if (!entry.inspector.el.hidden) entry.inspector.show(inspectorData(entry));
     }
-    const offModel = model.onChange(refreshInspector);
+
+    function syncToolbar() {
+      const readOnly = !entry.draft || entry.draft.readOnly;
+      addButton.disabled = readOnly;
+      addButton.title = readOnly ? readOnlyReason({ kind: entry.kind, draft: entry.draft, col: 0 }) : 'Ajouter une ligne';
+    }
+    syncToolbar();
+
+    // Le brouillon a besoin des colonnes (première page) et de la clé primaire (appel séparé).
+    function ensureDraft() {
+      if (entry.draft || !primaryKeyKnown || !model.columns.length) return;
+      const draft = createDraft({ columns: model.columns, primaryKey: entry.primaryKey });
+      entry.draft = draft;
+      let newCount = 0;
+      draft.onChange(() => {
+        // Les indices d'affichage des lignes de la table bougent : l'ancienne sélection n'a plus de sens.
+        const n = draft.newRows.length;
+        if (n !== newCount) { newCount = n; selection.clear(); }
+        entry.grid.refresh();
+        refreshInspector();
+      });
+      syncToolbar();
+      entry.grid.refresh();
+      refreshInspector();
+      if (activeEntry() === entry) refreshStatus();
+    }
+
+    const offModel = model.onChange(() => { ensureDraft(); refreshInspector(); });
     const offSelection = selection.onChange(refreshInspector);
 
     entry.el = h('div', { class: 'ws-tab' },
-      h('div', { class: 'ws-toolbar' }, filterButton, h('span', { class: 'ws-toolbar-spacer' }), inspectorButton),
+      h('div', { class: 'ws-toolbar' }, addButton, filterButton, h('span', { class: 'ws-toolbar-spacer' }), inspectorButton),
       entry.filterBar.el,
       h('div', { class: 'ws-tab-body' }, entry.grid.el, entry.inspector.el));
     entry.show = () => { entry.el.hidden = false; entry.grid.show(); };
@@ -90,7 +136,11 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     entry.destroy = () => { offModel(); offSelection(); entry.grid.destroy(); entry.el.remove(); };
 
     if (o.kind === 'table') {
-      api.primaryKey(sessionId, table).then((pk) => { entry.primaryKey = pk; }, showError);
+      api.primaryKey(sessionId, table).then((pk) => {
+        entry.primaryKey = pk;
+        primaryKeyKnown = true;
+        ensureDraft();
+      }, showError);
     }
     stage.append(entry.el);
     grids.set(tab.key, entry);
@@ -100,7 +150,9 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   /** Sélection de l'onglet → texte au format demandé, ou null (rien à copier, sélection trop grande, erreur). */
   function copyText(entry, format) {
     const { model, selection, table } = entry;
-    const sel = extractSelection(selection.rect, model.columns, (i) => model.rowAt(i));
+    // Copie = valeurs en base : les nouvelles lignes du brouillon sont ignorées.
+    const rect = tableRect(selection.rect, entry.draft?.newRows.length ?? 0);
+    const sel = extractSelection(rect, model.columns, (i) => model.rowAt(i));
     if (!sel) return null;
     if (!sel.complete) {
       toast('Sélection trop grande : seules les lignes chargées peuvent être copiées.', 'orange');
@@ -114,20 +166,178 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     }
   }
 
-  function openCopyMenu(entry, e) {
-    openMenu(COPY_FORMATS.map(({ format, label }) => ({
+  function openCellMenu(entry, e) {
+    const items = COPY_FORMATS.map(({ format, label }) => ({
       label,
       onSelect: () => {
         const text = copyText(entry, format);
         if (text != null) navigator.clipboard.writeText(text).catch((err) => toast(errorMessage(err), 'red'));
       },
-    })), { x: e.clientX, y: e.clientY, label: 'Copier la sélection' });
+    }));
+    if (entry.draft && !entry.draft.readOnly) {
+      const rows = selectedRows(entry).filter((t) => t.kind === 'row');
+      const restore = rows.length > 0 && rows.every((t) => entry.draft.isDeleted(t.values));
+      items.push(
+        { label: 'Mettre à NULL', onSelect: () => setNull(entry) },
+        { label: 'Dupliquer la ligne', onSelect: () => duplicateRows(entry) },
+        { label: restore ? 'Restaurer la ligne' : 'Supprimer la ligne', danger: !restore, onSelect: () => deleteRows(entry) });
+    }
+    openMenu(items, { x: e.clientX, y: e.clientY, label: 'Actions sur la sélection' });
   }
 
-  // ⌘C quand la grille de l'onglet actif a le focus : TSV.
+  // ---------- Édition ----------
+
+  const selectedRows = (entry) => rowsInRect(entry.selection.rect, entry.draft?.newRows ?? [], (i) => entry.model.rowAt(i));
+
+  /** Brouillon modifiable, sinon toast avec la raison et null. */
+  function writableDraft(entry) {
+    const { draft } = entry;
+    if (draft && !draft.readOnly) return draft;
+    toast(readOnlyReason({ kind: entry.kind, draft, col: 0 }), 'orange');
+    return null;
+  }
+
+  /** Saisie (texte brut ou null) → brouillon, après normalizeInput. → { ok, error }. */
+  function commitText(entry, target, col, raw, original) {
+    const res = normalizeInput(entry.model.columns[col], original, raw);
+    if (!res.ok) { toast(res.error, 'red'); return res; }
+    if (target.kind === 'new') entry.draft.setNewCell(target.id, col, res.text);
+    else entry.draft.setCell(target.values, col, res.text);
+    return { ok: true };
+  }
+
+  function addRow(entry) {
+    const draft = writableDraft(entry);
+    if (!draft) return;
+    draft.addRow();
+    entry.grid.scrollToTop();
+    entry.selection.select(0, 0);
+    entry.grid.focus();
+  }
+
+  function duplicateRows(entry) {
+    const draft = writableDraft(entry);
+    if (!draft) return;
+    const targets = selectedRows(entry);
+    if (!targets.length) return;
+    // addRow() insère en tête : en partant de la fin, les copies gardent l'ordre de la sélection.
+    for (const t of [...targets].reverse()) {
+      if (t.kind === 'new') draft.addRow(new Map(t.texts));
+      else draft.duplicate(t.values);
+    }
+    entry.grid.scrollToTop();
+    entry.selection.select(0, 0);
+  }
+
+  /** Marque les lignes sélectionnées pour suppression (ou les restaure si toutes l'étaient) ; retire les nouvelles. */
+  function deleteRows(entry) {
+    const draft = writableDraft(entry);
+    if (!draft) return;
+    const targets = selectedRows(entry);
+    const rows = targets.filter((t) => t.kind === 'row').map((t) => t.values);
+    const restore = rows.length > 0 && rows.every((r) => draft.isDeleted(r));
+    for (const r of rows) if (restore || !draft.isDeleted(r)) draft.toggleDelete(r);
+    for (const t of targets) if (t.kind === 'new') draft.removeNew(t.id);
+  }
+
+  function setNull(entry) {
+    const draft = writableDraft(entry);
+    const rect = entry.selection.rect;
+    if (!draft || !rect) return;
+    const last = Math.min(rect.right, entry.model.columns.length - 1);
+    for (const t of selectedRows(entry)) {
+      if (t.kind === 'row' && draft.isDeleted(t.values)) continue;
+      for (let j = rect.left; j <= last; j++) {
+        const value = t.kind === 'row' ? t.values[j] : undefined;
+        if (readOnlyReason({ kind: entry.kind, draft, col: j, value })) continue;
+        commitText(entry, t, j, null, value);
+      }
+    }
+  }
+
+  /** Données de l'inspecteur pour la ligne de l'ancre (brouillon compris), ou null. */
+  function inspectorData(entry) {
+    const { model, selection, draft, kind } = entry;
+    const i = selection.anchorRow;
+    if (i == null || !model.columns.length) return null;
+    const columns = model.columns;
+    const disp = displayRow(i, draft?.newRows ?? []);
+    if (disp.kind === 'new') {
+      const target = { kind: 'new', id: disp.id };
+      return {
+        key: `new:${disp.id}`,
+        columns,
+        fields: columns.map((c, j) => {
+          const set = disp.texts.has(j);
+          const text = set ? disp.texts.get(j) : null;
+          const value = editorText(text, c, undefined);
+          return {
+            display: set ? draftDisplay(text, c, undefined) : { text: 'DEFAULT', cls: 'default' },
+            editable: !readOnlyReason({ kind, draft, col: j, value: undefined }),
+            edited: false,
+            value,
+            placeholder: !set ? 'DEFAULT' : text === null ? 'NULL' : '',
+            multi: needsTextarea(c, undefined, value),
+          };
+        }),
+        onEdit: (j, raw) => commitText(entry, target, j, raw, undefined),
+      };
+    }
+    const values = model.rowAt(disp.index);
+    if (!values) return null;
+    const target = { kind: 'row', values };
+    const deleted = draft?.isDeleted(values) ?? false;
+    return {
+      key: `row:${disp.index}:${draft ? draft.keyOf(values) : ''}`,
+      columns,
+      fields: columns.map((c, j) => {
+        const cell = draft ? draft.cell(values, j) : { edited: false, text: valueToText(values[j]) };
+        const value = editorText(cell.text, c, values[j]);
+        return {
+          display: cell.edited ? draftDisplay(cell.text, c, values[j]) : formatCell(values[j]),
+          editable: !deleted && !readOnlyReason({ kind, draft, col: j, value: values[j] }),
+          edited: cell.edited,
+          value,
+          placeholder: cell.text === null ? 'NULL' : '',
+          multi: needsTextarea(c, values[j], value),
+        };
+      }),
+      onEdit: (j, raw) => commitText(entry, target, j, raw, values[j]),
+    };
+  }
+
+  /** ⌘S / « Valider » : envoie le brouillon de l'onglet ; en cas d'échec, il est conservé. */
+  async function save(entry) {
+    if (!entry?.draft || entry.saving) return;
+    if (!entry.grid.commitEditor() || !entry.inspector.commit()) return; // saisie en cours refusée
+    if (!entry.draft.count) return;
+    entry.saving = true;
+    try {
+      const res = await saveDraft(entry.draft, {
+        apply: (changes) => api.applyChanges(sessionId, entry.table, changes),
+        reload: () => { entry.selection.clear(); entry.model.reload(); },
+      });
+      if (res.ok) toast(savedText(res.count), 'green');
+      else showError(res.error);
+    } finally {
+      entry.saving = false;
+    }
+  }
+
+  async function closeTab(key) {
+    if (!(await guardDraft(grids.get(key)?.draft, confirmDiscard))) return;
+    tabs.close(key);
+  }
+
+  function refreshStatus() {
+    const current = activeEntry();
+    statusbar.show(current?.model ?? null, current?.draft ?? null);
+  }
+
+  // ⌘C quand la grille de l'onglet actif a le focus (hors éditeur de cellule) : TSV.
   function onCopy(e) {
     const entry = tabs.active && grids.get(tabs.active.key);
-    if (!entry || !entry.grid.el.contains(document.activeElement)) return;
+    if (!entry || !entry.grid.el.contains(document.activeElement) || isTextField(document.activeElement)) return;
     e.preventDefault(); // même sans texte : la copie native de la grille n'a pas de sens
     const text = copyText(entry, 'tsv');
     if (text != null) e.clipboardData.setData('text/plain', text);
@@ -143,7 +353,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     const current = active && gridFor(active);
     current?.show();
     empty.hidden = Boolean(active);
-    statusbar.show(current?.model ?? null);
+    statusbar.show(current?.model ?? null, current?.draft ?? null);
     tabBar.render(tabs);
     sidebar.setActive(active?.key ?? null);
   }
@@ -151,19 +361,28 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   sync();
 
   function onKeydown(e) {
-    if (e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'w' && tabs.active) {
+    const action = shortcut(e);
+    if (!action || !tabs.active) return;
+    if (e.target?.closest?.('dialog')) return; // feuille ouverte (ex. « Jeter les modifications ? »)
+    const entry = grids.get(tabs.active.key);
+    if (action === 'undo') {
+      if (isTextField(e.target)) return; // le champ annule sa propre frappe
       e.preventDefault();
-      tabs.close(tabs.active.key);
+      entry?.draft?.discard();
+      return;
     }
-    if (e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f' && tabs.active) {
-      e.preventDefault();
-      grids.get(tabs.active.key)?.filterBar.show();
-    }
+    e.preventDefault();
+    if (action === 'close') closeTab(tabs.active.key);
+    else if (action === 'find') entry?.filterBar.show();
+    else if (action === 'save') save(entry);
   }
   document.addEventListener('keydown', onKeydown);
 
   let closing = false;
   async function disconnect() {
+    if (closing) return;
+    const pending = [...grids.values()].reduce((n, entry) => n + (entry.draft?.count ?? 0), 0);
+    if (pending && !(await confirmDiscard(pending))) return;
     if (closing) return;
     closing = true;
     try {

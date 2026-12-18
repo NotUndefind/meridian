@@ -45,7 +45,7 @@ export function createDraft({ columns, primaryKey }) {
   let news = [];             // [{ id, texts }] ordre d'affichage (récent en tête)
   let nextId = 1;
   const listeners = [];
-  const emit = () => listeners.forEach((cb) => cb());
+  const emit = () => [...listeners].forEach((cb) => cb());
 
   const keyOf = (row) => JSON.stringify(keyIdx.map((i) => row[i]?.v));
   const keyParts = (row) => keyIdx.map((i) => ({ column: columns[i].name, value: row[i] }));
@@ -133,6 +133,10 @@ export function createDraft({ columns, primaryKey }) {
       return [...dels, ...ups, ...ins];
     },
     discard() { edits.clear(); deleted.clear(); news = []; emit(); },
-    onChange(cb) { listeners.push(cb); },
+    /** → fonction de désabonnement. */
+    onChange(cb) {
+      listeners.push(cb);
+      return () => { const i = listeners.indexOf(cb); if (i >= 0) listeners.splice(i, 1); };
+    },
   };
 }

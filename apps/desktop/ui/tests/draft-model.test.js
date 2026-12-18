@@ -159,3 +159,13 @@ test('normalizeInput booléen et JSON', () => {
   assert.equal(normalizeInput(jsonCol, { t: 'Json', v: {} }, '{"a":1}').ok, true);
   assert.deepEqual(normalizeInput(boolCol, { t: 'Bool', v: true }, null), { ok: true, text: null });
 });
+
+test('onChange renvoie une fonction de désabonnement', () => {
+  const d = mk();
+  let calls = 0;
+  const off = d.onChange(() => { calls++; });
+  d.addRow();
+  off();
+  d.addRow();
+  assert.equal(calls, 1);
+});

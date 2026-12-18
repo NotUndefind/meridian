@@ -1,34 +1,87 @@
 // Inspecteur de ligne : panneau à droite, un champ par colonne (nom, type en gris, valeur).
-// Lecture seule pour l'instant : onEdit sera branché avec le brouillon d'édition.
+// Les champs éditables modifient le brouillon : Entrée ou perte du focus valide, Échap rétablit, « NULL » met à NULL.
 
-import { h, fill } from '../ui.js';
-import { formatCell } from '../format.js';
+import { h, fill, button } from '../ui.js';
 
 /**
- * Renvoie { el, show(data | null) } ; data = { columns, values, canEdit(i), cell(i) }.
- * cell(i) → valeur affichée de la colonne i (par défaut values[i]) ; canEdit et onEdit ne servent pas encore.
+ * Renvoie { el, show(data | null), commit() }.
+ * data = { key, columns, fields, onEdit } :
+ *  - key : identité de la ligne affichée ;
+ *  - fields[i] = { display: { text, cls }, editable, value (texte du champ), placeholder, multi } ;
+ *  - onEdit(i, text | null) → { ok, error } (validation et toast côté appelant).
+ * Un show() aux données identiques ne refait pas le rendu (un champ en cours de saisie reste intact).
  */
-export function createInspector(_options = {}) {
+export function createInspector() {
   const body = h('div', { class: 'inspector-body' });
   const el = h('aside', { class: 'inspector', hidden: true, 'aria-label': 'Inspecteur de ligne' },
     h('div', { class: 'inspector-title' }, 'Ligne'), body);
+  let signature = null;
+  let current = null;   // data affichée
+  let rendering = false; // fill() en cours : les blur des champs retirés sont ignorés
+  const inputs = [];     // index de colonne → champ (ou undefined)
+
+  /** Valide le champ i s'il a changé. → true si rien à faire ou si le brouillon l'a accepté. */
+  function commitField(i, { revertOnError }) {
+    const input = inputs[i];
+    if (!input || !current || input.value === input.dataset.initial) return true;
+    const res = current.onEdit(i, input.value);
+    if (!res.ok && revertOnError) input.value = input.dataset.initial;
+    return res.ok;
+  }
+
+  function field(c, f, i) {
+    const label = h('div', { class: 'inspector-label' },
+      h('span', { class: 'inspector-name' }, c.name),
+      c.type_name && h('span', { class: 'inspector-type' }, c.type_name));
+    if (!f.editable) {
+      return h('div', { class: 'inspector-field' }, label,
+        h('div', { class: f.display.cls ? `inspector-value inspector-value--${f.display.cls}` : 'inspector-value' }, f.display.text));
+    }
+    const input = h(f.multi ? 'textarea' : 'input', {
+      class: `inspector-input${f.edited ? ' is-edited' : ''}`, spellcheck: false, 'aria-label': c.name,
+      placeholder: f.placeholder || null, rows: f.multi ? 4 : null,
+      dataset: { initial: f.value },
+      onKeydown: (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); input.value = input.dataset.initial; input.blur(); }
+        if (e.key === 'Enter' && !e.metaKey && !e.altKey && !e.ctrlKey && !(e.shiftKey && f.multi)) {
+          e.preventDefault();
+          commitField(i, { revertOnError: false });
+        }
+      },
+      onBlur: () => { if (!rendering) commitField(i, { revertOnError: true }); },
+    });
+    input.value = f.value;
+    inputs[i] = input;
+    return h('div', { class: 'inspector-field' }, label,
+      h('div', { class: 'inspector-edit' }, input,
+        button('NULL', { size: 'xs', onClick: () => current?.onEdit(i, null), attrs: { title: 'Mettre à NULL' } })));
+  }
 
   return {
     el,
     show(data) {
-      if (!data) {
-        fill(body, h('p', { class: 'inspector-empty' }, 'Sélectionne une cellule pour afficher sa ligne.'));
-        return;
+      const next = data ? JSON.stringify([data.key, data.columns.map((c) => c.name), data.fields]) : null;
+      if (next !== null && next === signature) { current = data; return; }
+      signature = next;
+      current = data;
+      const focused = inputs.indexOf(document.activeElement);
+      inputs.length = 0;
+      rendering = true;
+      try {
+        if (!data) {
+          fill(body, h('p', { class: 'inspector-empty' }, 'Sélectionne une cellule pour afficher sa ligne.'));
+        } else {
+          fill(body, data.columns.map((c, i) => field(c, data.fields[i], i)));
+        }
+      } finally {
+        rendering = false;
       }
-      const { columns, values, cell = (i) => values[i] } = data;
-      fill(body, columns.map((c, i) => {
-        const { text, cls } = formatCell(cell(i));
-        return h('div', { class: 'inspector-field' },
-          h('div', { class: 'inspector-label' },
-            h('span', { class: 'inspector-name' }, c.name),
-            c.type_name && h('span', { class: 'inspector-type' }, c.type_name)),
-          h('div', { class: cls ? `inspector-value inspector-value--${cls}` : 'inspector-value' }, text));
-      }));
+      if (focused >= 0) inputs[focused]?.focus({ preventScroll: true });
+    },
+    /** Valide le champ focalisé (avant ⌘S). → false si la saisie est refusée. */
+    commit() {
+      const i = inputs.indexOf(document.activeElement);
+      return i < 0 || commitField(i, { revertOnError: false });
     },
   };
 }
