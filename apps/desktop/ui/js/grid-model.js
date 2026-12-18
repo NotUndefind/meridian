@@ -10,7 +10,7 @@
 
 /**
  * fetchPage(offset, limit, sort) → Promise<{ columns, rows, offset, has_more }>
- * fetchCount() → Promise<number> ; onError(err) est appelé si le comptage échoue.
+ * fetchCount() → Promise<{ rows, estimated }> ; onError(err) est appelé si le comptage échoue.
  */
 export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPages = 10, onError = () => {} }) {
   const listeners = new Set();
@@ -22,6 +22,7 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
   let columns = [];
   let sort = [];
   let total = null;
+  let totalEstimated = false; // le total vient des statistiques du moteur
   let knownEnd = 0;          // fin de la plus haute page chargée (lignes atteintes)
   let endOffset = null;      // fin réelle de la table, connue quand une page répond has_more = false
   let error = null;          // échec de la dernière page demandée (null si aucun)
@@ -30,10 +31,12 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
 
   Promise.resolve()
     .then(fetchCount)
-    .then((n) => { total = n; emit(); }, onError);
+    .then((c) => { total = c.rows; totalEstimated = c.estimated; emit(); }, onError);
 
+  // Un total estimé (statistiques du moteur) peut être trop bas : il ne borne pas les demandes.
   function lastRow() {
     if (endOffset != null) return endOffset;
+    if (totalEstimated) return Infinity;
     return total ?? Infinity;
   }
 
@@ -137,6 +140,7 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
     get reachedCount() { return knownEnd; },
     get cachedPages() { return pages.size; },
     get total() { return total; },
+    get totalEstimated() { return totalEstimated; },
     get columns() { return columns; },
     get sort() { return sort; },
     get error() { return error; },

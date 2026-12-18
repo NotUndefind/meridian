@@ -27,7 +27,11 @@ async function pickSqliteFile() {
 
 export const api = {
   listConnections: () => invoke('list_connections'),
-  saveConnection: (connection) => invoke('save_connection', { connection }),
+  // password : null = inchangé, '' = supprimer, sinon nouveau mot de passe.
+  saveConnection: (connection, password = null) => invoke('save_connection', { connection, password }),
+  testConnection: (connection, password = null) => invoke('test_connection', { connection, password }),
+  parseConnectionUrl: (url) => invoke('parse_connection_url', { url }),
+  connectionUrl: (id, withPassword = false) => invoke('connection_url', { id, withPassword }),
   deleteConnection: (id) => invoke('delete_connection', { id }),
   listGroups: () => invoke('list_groups'),
   saveGroup: (group) => invoke('save_group', { group }),

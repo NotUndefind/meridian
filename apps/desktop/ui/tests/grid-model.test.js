@@ -31,21 +31,21 @@ test('grid_renders_before_count_resolves', async () => {
   await m.ensureRange(0, 50);
   assert.equal(m.rowAt(0)[0].v, '0');
   assert.equal(m.total, null);
-  resolveCount(1000);
+  resolveCount({ rows: 1000, estimated: false });
   await tick();
   assert.equal(m.total, 1000);
 });
 
 test('pas de requête en double pour une page en vol', async () => {
   const fp = spyPages(1000);
-  const m = createGridModel({ fetchPage: fp, fetchCount: async () => 1000 });
+  const m = createGridModel({ fetchPage: fp, fetchCount: async () => ({ rows: 1000, estimated: false }) });
   await Promise.all([m.ensureRange(0, 10), m.ensureRange(5, 20)]);
   assert.equal(fp.calls.length, 1);
 });
 
 test('ensureRange au-delà de la première page charge la page 2', async () => {
   const fp = spyPages(1000);
-  const m = createGridModel({ fetchPage: fp, fetchCount: async () => 1000 });
+  const m = createGridModel({ fetchPage: fp, fetchCount: async () => ({ rows: 1000, estimated: false }) });
   await m.ensureRange(310, 320);
   assert.deepEqual(fp.calls.map((c) => [c.offset, c.limit]), [[300, 300]]);
   assert.equal(m.rowAt(310)[0].v, '310');
@@ -55,7 +55,7 @@ test('ensureRange au-delà de la première page charge la page 2', async () => {
 });
 
 test('rowCount : lignes connues + 1 tant qu\'il en reste, colonnes exposées', async () => {
-  const m = createGridModel({ fetchPage: fakePages(450), fetchCount: async () => 450 });
+  const m = createGridModel({ fetchPage: fakePages(450), fetchCount: async () => ({ rows: 450, estimated: false }) });
   assert.equal(m.rowCount, 0);
   await m.ensureRange(0, 10);
   assert.equal(m.rowCount, 301);
@@ -68,7 +68,7 @@ test('rowCount : lignes connues + 1 tant qu\'il en reste, colonnes exposées', a
 
 test('ne demande pas de page au-delà de la fin connue', async () => {
   const fp = spyPages(100);
-  const m = createGridModel({ fetchPage: fp, fetchCount: async () => 100 });
+  const m = createGridModel({ fetchPage: fp, fetchCount: async () => ({ rows: 100, estimated: false }) });
   await m.ensureRange(0, 10);
   await m.ensureRange(90, 700);
   assert.equal(fp.calls.length, 1);
@@ -76,7 +76,7 @@ test('ne demande pas de page au-delà de la fin connue', async () => {
 
 test('toggleSort cycle et vide le cache', async () => {
   const fp = spyPages(1000);
-  const m = createGridModel({ fetchPage: fp, fetchCount: async () => 1000 });
+  const m = createGridModel({ fetchPage: fp, fetchCount: async () => ({ rows: 1000, estimated: false }) });
   await m.ensureRange(0, 10);
   assert.deepEqual(m.sort, []);
 
@@ -99,7 +99,7 @@ test('toggleSort cycle et vide le cache', async () => {
 });
 
 test('tri à une seule colonne : changer de colonne repart en ASC', () => {
-  const m = createGridModel({ fetchPage: fakePages(10), fetchCount: async () => 10 });
+  const m = createGridModel({ fetchPage: fakePages(10), fetchCount: async () => ({ rows: 10, estimated: false }) });
   m.toggleSort('id');
   m.toggleSort('id');
   m.toggleSort('name');
@@ -110,7 +110,7 @@ test('une réponse de page arrivée après un changement de tri est ignorée', a
   const pending = [];
   const fetchPage = (offset, limit, sort) => new Promise((resolve) => pending.push({ sort, resolve }));
   const page = (v) => ({ columns: COLUMNS, rows: [[{ t: 'Int', v }]], offset: 0, has_more: false });
-  const m = createGridModel({ fetchPage, fetchCount: async () => 1 });
+  const m = createGridModel({ fetchPage, fetchCount: async () => ({ rows: 1, estimated: false }) });
 
   const stale = m.ensureRange(0, 10);
   m.toggleSort('id');
@@ -129,7 +129,7 @@ test('une réponse de page arrivée après un changement de tri est ignorée', a
 test('réponse périmée arrivée avant la nouvelle : rien n\'est mis en cache', async () => {
   const pending = [];
   const fetchPage = (offset, limit, sort) => new Promise((resolve) => pending.push({ sort, resolve }));
-  const m = createGridModel({ fetchPage, fetchCount: async () => 1 });
+  const m = createGridModel({ fetchPage, fetchCount: async () => ({ rows: 1, estimated: false }) });
   const stale = m.ensureRange(0, 10);
   m.toggleSort('id');
   pending[0].resolve({ columns: COLUMNS, rows: [[{ t: 'Int', v: 'ancien' }]], offset: 0, has_more: false });
@@ -157,7 +157,7 @@ test('une erreur de page rejette ensureRange et permet de réessayer', async () 
   let fail = true;
   const ok = fakePages(10);
   const fetchPage = (o, l, s) => (fail ? Promise.reject({ code: 'x', message: 'boum' }) : ok(o, l, s));
-  const m = createGridModel({ fetchPage, fetchCount: async () => 10 });
+  const m = createGridModel({ fetchPage, fetchCount: async () => ({ rows: 10, estimated: false }) });
   await assert.rejects(m.ensureRange(0, 5), { message: 'boum' });
   fail = false;
   await m.ensureRange(0, 5);
@@ -176,7 +176,7 @@ test('erreur de comptage : total reste null et onError est appelé', async () =>
 
 test('défiler 50 pages : le cache ne dépasse jamais maxPages, la fin connue survit à l\'éviction', async () => {
   const fp = spyPages(50 * 300);
-  const m = createGridModel({ fetchPage: fp, fetchCount: async () => 50 * 300 });
+  const m = createGridModel({ fetchPage: fp, fetchCount: async () => ({ rows: 50 * 300, estimated: false }) });
   for (let p = 0; p < 50; p++) {
     await m.ensureRange(p * 300, p * 300 + 50);
     assert.ok(m.cachedPages <= 10, `page ${p} : ${m.cachedPages} pages en cache`);
@@ -189,7 +189,7 @@ test('défiler 50 pages : le cache ne dépasse jamais maxPages, la fin connue su
 });
 
 test('maxPages est réglable', async () => {
-  const m = createGridModel({ fetchPage: fakePages(3000), fetchCount: async () => 3000, maxPages: 2 });
+  const m = createGridModel({ fetchPage: fakePages(3000), fetchCount: async () => ({ rows: 3000, estimated: false }), maxPages: 2 });
   for (let p = 0; p < 5; p++) await m.ensureRange(p * 300, p * 300 + 1);
   assert.equal(m.cachedPages, 2);
   assert.ok(m.rowAt(4 * 300) && m.rowAt(3 * 300));
@@ -197,7 +197,7 @@ test('maxPages est réglable', async () => {
 
 test('page libérée → redemandée quand elle redevient visible', async () => {
   const fp = spyPages(50 * 300);
-  const m = createGridModel({ fetchPage: fp, fetchCount: async () => 50 * 300 });
+  const m = createGridModel({ fetchPage: fp, fetchCount: async () => ({ rows: 50 * 300, estimated: false }) });
   for (let p = 0; p < 20; p++) await m.ensureRange(p * 300, p * 300 + 50);
   assert.equal(m.rowAt(0), undefined);
   const before = fp.calls.length;
@@ -216,7 +216,7 @@ test('glissement rapide : seules la page en vol et la dernière demandée sont c
     calls.push(offset);
     return offset === 0 ? gate.then(() => inner(offset, limit, sort)) : inner(offset, limit, sort);
   };
-  const m = createGridModel({ fetchPage, fetchCount: async () => 50 * 300 });
+  const m = createGridModel({ fetchPage, fetchCount: async () => ({ rows: 50 * 300, estimated: false }) });
   const waits = [m.ensureRange(0, 50)];
   for (let p = 1; p <= 20; p++) waits.push(m.ensureRange(p * 300, p * 300 + 50));
   assert.deepEqual(calls, [0], 'une seule requête en vol');
@@ -235,7 +235,7 @@ test('revenir sur une zone déjà chargée annule la cible en attente', async ()
     calls.push(offset);
     return offset === 300 ? gate.then(() => inner(offset, limit, sort)) : inner(offset, limit, sort);
   };
-  const m = createGridModel({ fetchPage, fetchCount: async () => 50 * 300 });
+  const m = createGridModel({ fetchPage, fetchCount: async () => ({ rows: 50 * 300, estimated: false }) });
   await m.ensureRange(0, 10);
   const a = m.ensureRange(300, 310);
   const b = m.ensureRange(9000, 9010);
@@ -289,7 +289,7 @@ test('échec de la première page : error exposé et signalé, retry() l\'efface
   let fail = true;
   const ok = fakePages(10);
   const fetchPage = (o, l, s) => (fail ? Promise.reject({ code: 'x', message: 'boum' }) : ok(o, l, s));
-  const m = createGridModel({ fetchPage, fetchCount: async () => 10 });
+  const m = createGridModel({ fetchPage, fetchCount: async () => ({ rows: 10, estimated: false }) });
   await tick();
   let calls = 0;
   m.onChange(() => calls++);
@@ -310,7 +310,7 @@ test('une page chargée avec succès ou un changement de tri efface l\'erreur', 
   let fail = true;
   const ok = fakePages(10);
   const fetchPage = (o, l, s) => (fail ? Promise.reject({ message: 'boum' }) : ok(o, l, s));
-  const m = createGridModel({ fetchPage, fetchCount: async () => 10 });
+  const m = createGridModel({ fetchPage, fetchCount: async () => ({ rows: 10, estimated: false }) });
   await assert.rejects(m.ensureRange(0, 5));
   m.toggleSort('id');
   assert.equal(m.error, null);
@@ -318,4 +318,29 @@ test('une page chargée avec succès ou un changement de tri efface l\'erreur', 
   fail = false;
   await m.ensureRange(0, 5);
   assert.equal(m.error, null);
+});
+
+test('un total estimé est signalé', async () => {
+  const m = createGridModel({ fetchPage: fakePages(10), fetchCount: async () => ({ rows: 2_000_000, estimated: true }) });
+  await m.ensureRange(0, 5);
+  await tick();
+  assert.equal(m.total, 2_000_000);
+  assert.equal(m.totalEstimated, true);
+});
+
+test('total estimé : ne plafonne pas le défilement si la table est plus grande', async () => {
+  const m = createGridModel({ fetchPage: fakePages(1200), fetchCount: async () => ({ rows: 1000, estimated: true }), pageSize: 100 });
+  await tick();
+  assert.equal(m.total, 1000);
+  assert.equal(m.totalEstimated, true);
+  await m.ensureRange(1150, 1199);
+  assert.equal(m.rowAt(1199)[0].v, '1199');
+  assert.equal(m.rowCount, 1200);
+});
+
+test('total exact : totalEstimated reste faux', async () => {
+  const m = createGridModel({ fetchPage: fakePages(100), fetchCount: async () => ({ rows: 100, estimated: false }) });
+  await tick();
+  assert.equal(m.total, 100);
+  assert.equal(m.totalEstimated, false);
 });

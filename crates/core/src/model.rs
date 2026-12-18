@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+/// Nombre de lignes d'une table ; `estimated` vaut vrai quand il vient des statistiques du moteur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowCount {
+    pub rows: u64,
+    pub estimated: bool,
+}
+
 /// Valeur de cellule. `Int` est sérialisé en chaîne (précision JS limitée à 2^53).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", content = "v")]

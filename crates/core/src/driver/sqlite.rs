@@ -8,7 +8,9 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use super::Driver;
 use crate::error::{CoreError, Result};
-use crate::model::{Column, DbObject, ObjectKind, Page, PageQuery, SchemaObjects, TableRef, Value};
+use crate::model::{
+    Column, DbObject, ObjectKind, Page, PageQuery, RowCount, SchemaObjects, TableRef, Value,
+};
 use crate::sql::{count_rows, select_page, Dialect, Sqlite};
 
 const PREVIEW_BYTES: usize = 32;
@@ -181,13 +183,16 @@ impl Driver for SqliteDriver {
         .await
     }
 
-    async fn count(&self, t: &TableRef) -> Result<u64> {
+    async fn count(&self, t: &TableRef) -> Result<RowCount> {
         let built = count_rows(&Sqlite, t);
         run_blocking(self.count_conn(), move |conn| {
             let n: i64 = conn
                 .query_row(&built.sql, [], |r| r.get(0))
                 .map_err(query_err)?;
-            Ok(u64::try_from(n).unwrap_or(0))
+            Ok(RowCount {
+                rows: u64::try_from(n).unwrap_or(0),
+                estimated: false,
+            })
         })
         .await
     }
@@ -285,7 +290,7 @@ mod tests {
         let page = page.expect("la première page ne doit pas attendre le comptage");
         assert_eq!(page.unwrap().rows.len(), 3);
         assert!(!count_done_early, "le comptage aurait dû être bloqué");
-        assert_eq!(counting.await.unwrap().unwrap(), 3);
+        assert_eq!(counting.await.unwrap().unwrap().rows, 3);
     }
 
     #[test]

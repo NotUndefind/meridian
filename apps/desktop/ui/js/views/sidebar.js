@@ -3,15 +3,15 @@
 import { h, fill } from '../ui.js';
 import { icon } from '../icons.js';
 import { foldText } from '../format.js';
+import { groupObjects } from '../sidebar-model.js';
 
 const KIND_ICON = { table: 'table', view: 'eye' };
-const SECTIONS = [{ kind: 'table', label: 'Tables' }, { kind: 'view', label: 'Vues' }];
 
 /**
- * objects : [{ schema, name, kind, key }]. Callbacks : onOpen(object), onDisconnect().
- * Renvoie { el, setObjects(objects), setActive(key | null) }.
+ * objects : [{ schema, name, kind, key }]. Callbacks : onOpen(object), onDisconnect(), onSelectDatabase(name).
+ * Renvoie { el, setDatabases(list, selected), setObjects(objects), setActive(key | null) }.
  */
-export function createSidebar({ connection, onOpen, onDisconnect }) {
+export function createSidebar({ connection, onOpen, onDisconnect, onSelectDatabase }) {
   let objects = [];
   let activeKey = null;
   let query = '';
@@ -21,6 +21,11 @@ export function createSidebar({ connection, onOpen, onDisconnect }) {
     spellcheck: 'false', autocomplete: 'off',
     onInput: (e) => { query = foldText(e.target.value.trim()); render(); },
   });
+  const dbSelect = h('select', {
+    class: 'db-select', 'aria-label': 'Base',
+    onChange: (e) => onSelectDatabase?.(e.target.value),
+  });
+  const dbPicker = h('label', { class: 'db-picker', hidden: true }, h('span', { class: 'db-picker-label' }, 'Base'), dbSelect);
   const nav = h('nav', { class: 'nav', 'aria-label': 'Objets de la base' }, h('p', { class: 'nav-hint' }, 'Chargement…'));
 
   const el = h('aside', { class: 'sidebar' },
@@ -30,6 +35,7 @@ export function createSidebar({ connection, onOpen, onDisconnect }) {
       h('span', { class: 'ws-conn-name', title: connection.file || connection.name }, connection.name),
       h('button', { type: 'button', class: 'icon-btn', title: 'Se déconnecter', 'aria-label': 'Se déconnecter', onClick: onDisconnect },
         icon('log-out', 15))),
+    dbPicker,
     h('label', { class: 'search' }, h('span', { class: 'search-icon' }, icon('search', 14)), input),
     nav);
 
@@ -40,17 +46,19 @@ export function createSidebar({ connection, onOpen, onDisconnect }) {
   }, h('span', { class: 'nav-icon' }, icon(KIND_ICON[o.kind] || 'table', 15)), h('span', { class: 'nav-label' }, o.name));
 
   function render() {
-    const visible = query ? objects.filter((o) => foldText(o.name).includes(query)) : objects;
-    const sections = SECTIONS.map(({ kind, label }) => {
-      const list = visible.filter((o) => o.kind === kind);
-      return list.length && [h('h2', { class: 'nav-heading' }, label), list.map(item)];
-    }).filter(Boolean);
+    const sections = groupObjects(objects, query)
+      .map(({ heading, items }) => [h('h2', { class: 'nav-heading' }, heading), items.map(item)]);
     if (sections.length) fill(nav, sections);
     else fill(nav, h('p', { class: 'nav-hint' }, query ? 'Aucun résultat.' : 'Aucune table.'));
   }
 
   return {
     el,
+    setDatabases(list, selected) {
+      fill(dbSelect, list.map((name) => h('option', { value: name, selected: name === selected }, name)));
+      dbSelect.value = selected;
+      dbPicker.hidden = list.length < 2;
+    },
     setObjects(list) { objects = list; render(); },
     setActive(key) { activeKey = key; if (objects.length) render(); },
   };

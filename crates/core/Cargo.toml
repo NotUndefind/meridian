@@ -10,10 +10,17 @@ serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 rusqlite = { workspace = true, features = ["column_decltype"] }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 uuid.workspace = true
 dirs.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+keyring.workspace = true
+tokio-postgres.workspace = true
+postgres-native-tls.workspace = true
+native-tls.workspace = true
+mysql_async.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

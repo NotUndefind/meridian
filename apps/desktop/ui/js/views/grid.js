@@ -58,7 +58,10 @@ export function createGrid({ model, onError }) {
   function render() {
     if (el.hidden) return;
     renderHeader();
-    const count = model.total ?? model.rowCount;
+    // Un total estimé peut être trop bas : les lignes atteintes au-delà restent défilables.
+    const count = model.total == null
+      ? model.rowCount
+      : model.totalEstimated ? Math.max(model.total, model.rowCount) : model.total;
     const top = scroller.scrollTop;
     const height = Math.max(0, scroller.clientHeight - HEADER_H);
     const metrics = scrollMetrics(count, ROW_H, height);
