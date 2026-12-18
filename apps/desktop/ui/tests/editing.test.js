@@ -208,3 +208,13 @@ test('editorChanged : une chaîne vide saisie dans une cellule NULL / DEFAULT es
   assert.equal(editorChanged('', '', '', true), false);
   assert.equal(editorChanged('1', 'true', 'true', false), false);
 });
+
+test('mouseAction : clic simple, ⇧-clic, double-clic', async () => {
+  const { mouseAction } = await import('../js/editing.js');
+  assert.equal(mouseAction({ detail: 1, shiftKey: false }), 'select');
+  assert.equal(mouseAction({ detail: 1, shiftKey: true }), 'extend');
+  assert.equal(mouseAction({ detail: 2, shiftKey: false }), 'edit');
+  assert.equal(mouseAction({ detail: 3, shiftKey: false }), 'edit');
+  assert.equal(mouseAction({ detail: 2, shiftKey: true }), 'extend');
+  assert.equal(mouseAction({ shiftKey: false }), 'select');
+});

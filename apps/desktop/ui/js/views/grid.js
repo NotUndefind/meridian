@@ -9,7 +9,7 @@ import { errorMessage } from '../api.js';
 import { formatCell } from '../format.js';
 import { scrollMetrics, rowAtScroll } from '../grid-model.js';
 import { normalizeInput } from '../draft-model.js';
-import { displayRow, readOnlyReason, draftDisplay, editorText, editorChanged, needsTextarea, gridKey } from '../editing.js';
+import { displayRow, readOnlyReason, draftDisplay, editorText, editorChanged, needsTextarea, gridKey, mouseAction } from '../editing.js';
 
 const ROW_H = 26;      // doit correspondre à --row-h dans app.css
 const OVERSCAN = 12;   // lignes rendues au-dessus et au-dessous de la zone visible
@@ -309,13 +309,14 @@ export function createGrid({
     e.preventDefault(); // pas de sélection de texte native au ⇧-clic
     tip.hidden = true;
     scroller.focus({ preventScroll: true }); // valide un éditeur ouvert (blur)
-    if (e.shiftKey) selection.extend(cell.row, cell.col);
-    else selection.select(cell.row, cell.col);
-  }
-
-  function onDoubleClick(e) {
-    const cell = cellAt(e);
-    if (cell) openEditor(cell.row, cell.col);
+    // Le double-clic est détecté ici (e.detail) : le rendu déclenché par la sélection remplace les
+    // cellules, donc l'événement dblclick natif n'atteint plus la bonne cible.
+    const action = mouseAction(e);
+    if (action === 'extend') selection.extend(cell.row, cell.col);
+    else {
+      selection.select(cell.row, cell.col);
+      if (action === 'edit') openEditor(cell.row, cell.col); // après le focus : pas de blur parasite
+    }
   }
 
   function onContext(e) {
@@ -340,7 +341,6 @@ export function createGrid({
   const unsubscribe = model.onChange(schedule);
   const unsubscribeSelection = selection.onChange(schedule);
   body.addEventListener('mousedown', onMouseDown);
-  body.addEventListener('dblclick', onDoubleClick);
   body.addEventListener('contextmenu', onContext);
   scroller.addEventListener('keydown', onKeydown);
   scroller.addEventListener('scroll', onScroll, { passive: true });

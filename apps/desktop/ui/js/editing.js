@@ -120,6 +120,12 @@ export function gridKey(e) {
   return null;
 }
 
+/** Action d'un mousedown sur une cellule : 'select' | 'extend' (⇧) | 'edit' (double-clic, e.detail >= 2). */
+export function mouseAction(e) {
+  if (e.shiftKey) return 'extend';
+  return (e.detail ?? 1) >= 2 ? 'edit' : 'select';
+}
+
 const NON_TEXT_INPUTS = new Set(['button', 'checkbox', 'radio', 'submit', 'reset', 'range', 'color', 'file']);
 
 /** Champ de saisie (⌘Z y annule la frappe au lieu de jeter le brouillon). */
