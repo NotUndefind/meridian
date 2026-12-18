@@ -15,7 +15,7 @@ use crate::model::{
     Column, DbObject, ObjectKind, Page, PageQuery, RowCount, SchemaObjects, TableRef, Value,
 };
 use crate::sql::{count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection};
-use crate::store::ConnectionConfig;
+use crate::store::{ConnectionConfig, SslMode};
 
 const DEFAULT_PORT: u16 = 3306;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -91,7 +91,7 @@ fn pool_opts(cfg: &ConnectionConfig, password: Option<String>) -> OptsBuilder {
         .db_name(cfg.database.clone())
         .prefer_socket(false)
         // Vérification du certificat et du nom d'hôte (réglages par défaut).
-        .ssl_opts(cfg.ssl.then(SslOpts::default))
+        .ssl_opts((cfg.ssl != SslMode::Off).then(SslOpts::default))
         // `setup` (et non `init`) : rejoué aussi après la réinitialisation d'une connexion rendue au pool.
         .setup(vec!["SET NAMES utf8mb4"])
         .tcp_keepalive(Some(KEEPALIVE_IDLE))
@@ -283,7 +283,8 @@ mod tests {
             file: None,
             group_id: None,
             color: None,
-            ssl: false,
+            ssl: SslMode::Off,
+            ssh: None,
         };
         let started = std::time::Instant::now();
         let err = MySqlDriver::connect_with_timeout(&cfg, None, Duration::from_millis(200))
@@ -349,7 +350,8 @@ mod tests {
             file: None,
             group_id: None,
             color: None,
-            ssl: false,
+            ssl: SslMode::Off,
+            ssh: None,
         };
         let opts = mysql_async::Opts::from(pool_opts(&cfg, None));
         // `setup` est rejoué après COM_RESET_CONNECTION, `init` non.

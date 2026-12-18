@@ -228,7 +228,7 @@ impl AppState {
 mod tests {
     use super::*;
     use meridian_core::secrets::{db_password_key, MemorySecrets};
-    use meridian_core::store::Engine;
+    use meridian_core::store::{Engine, SslMode};
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -255,7 +255,8 @@ mod tests {
             file: None,
             group_id: None,
             color: None,
-            ssl: false,
+            ssl: SslMode::Off,
+            ssh: None,
         }
     }
 
@@ -292,7 +293,8 @@ mod tests {
             file: Some(file),
             group_id: None,
             color: None,
-            ssl: false,
+            ssl: SslMode::Off,
+            ssh: None,
         }
     }
 

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use meridian_core::driver::connect::connect_with_timeout;
 use meridian_core::error::CoreError;
 use meridian_core::session::SessionManager;
-use meridian_core::store::{ConnectionConfig, Engine};
+use meridian_core::store::{ConnectionConfig, Engine, SslMode};
 use tempfile::TempDir;
 
 fn base_cfg(engine: Engine) -> ConnectionConfig {
@@ -19,7 +19,8 @@ fn base_cfg(engine: Engine) -> ConnectionConfig {
         file: None,
         group_id: None,
         color: None,
-        ssl: false,
+        ssl: SslMode::Off,
+        ssh: None,
     }
 }
 

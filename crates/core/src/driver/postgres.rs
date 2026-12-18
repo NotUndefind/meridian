@@ -16,7 +16,7 @@ use crate::model::{
 use crate::sql::{
     count_rows, qualified_table, select_page_projected, Dialect, Postgres, Projection,
 };
-use crate::store::ConnectionConfig;
+use crate::store::{ConnectionConfig, SslMode};
 
 const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATABASE: &str = "postgres";
@@ -81,7 +81,7 @@ impl PostgresDriver {
             .unwrap_or_else(|| DEFAULT_DATABASE.to_string());
         let driver = PostgresDriver {
             config,
-            ssl: cfg.ssl,
+            ssl: cfg.ssl != SslMode::Off,
             address: format!("{host}:{port}"),
             connect_timeout,
             initial_db: initial_db.clone(),
@@ -691,7 +691,8 @@ mod tests {
             file: None,
             group_id: None,
             color: None,
-            ssl: false,
+            ssl: SslMode::Off,
+            ssh: None,
         };
         let started = std::time::Instant::now();
         let err = PostgresDriver::connect_with_timeout(&cfg, None, Duration::from_millis(200))

@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, Result};
 
 const FILE_NAME: &str = "connections.json";
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u32 = 2;
+
+/// Port SSH utilisé quand `SshConfig::port` est vide.
+pub const DEFAULT_SSH_PORT: u16 = 22;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,6 +18,57 @@ pub enum Engine {
     #[serde(rename = "mysql")]
     MySql,
     Sqlite,
+}
+
+/// Mode SSL d'une connexion réseau.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SslMode {
+    #[default]
+    Off,
+    Verify,
+    NoVerify,
+}
+
+impl<'de> Deserialize<'de> for SslMode {
+    /// Accepte `"off" | "verify" | "no_verify"` et les booléens hérités
+    /// (`true` → `Verify`, `false` → `Off`).
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(SslMode::Verify),
+            Raw::Bool(false) => Ok(SslMode::Off),
+            Raw::Text(t) => match t.as_str() {
+                "off" => Ok(SslMode::Off),
+                "verify" => Ok(SslMode::Verify),
+                "no_verify" => Ok(SslMode::NoVerify),
+                other => Err(serde::de::Error::custom(format!(
+                    "mode SSL inconnu : {other}"
+                ))),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SshConfig {
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    pub user: String,
+    pub auth: SshAuth,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum SshAuth {
+    Password,
+    Key { path: PathBuf },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,7 +91,9 @@ pub struct ConnectionConfig {
     #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
-    pub ssl: bool,
+    pub ssl: SslMode,
+    #[serde(default)]
+    pub ssh: Option<SshConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,6 +119,8 @@ pub struct Store {
     /// Vrai si le fichier existant est illisible et n'a pas pu être sauvegardé :
     /// `save` refuse alors d'écraser les données de l'utilisateur.
     backup_failed: bool,
+    /// Vrai si le fichier vient d'une version plus récente : jamais écrasé.
+    newer_format: bool,
 }
 
 /// Dossier de données de l'application.
@@ -86,6 +144,7 @@ impl Store {
             connections: vec![],
             groups: vec![],
             backup_failed: false,
+            newer_format: false,
         };
         let path = dir.join(FILE_NAME);
         let parsed = match std::fs::read(&path) {
@@ -95,6 +154,7 @@ impl Store {
         };
         match parsed {
             Some(content) => {
+                store.newer_format = content.version > FILE_VERSION;
                 store.connections = content.connections;
                 store.groups = content.groups;
             }
@@ -168,6 +228,11 @@ impl Store {
                 "{FILE_NAME} est illisible et n'a pas pu être sauvegardé : sauvegarde annulée pour ne pas écraser vos données"
             )));
         }
+        if self.newer_format {
+            return Err(CoreError::Io(format!(
+                "{FILE_NAME} vient d'une version plus récente de Meridian : il n'est pas modifié"
+            )));
+        }
         let io = |e: std::io::Error| CoreError::Io(e.to_string());
         std::fs::create_dir_all(&self.dir).map_err(io)?;
         let content = FileContent {
@@ -204,7 +269,8 @@ mod tests {
             file: Some("/tmp/x.db".into()),
             group_id: None,
             color: None,
-            ssl: false,
+            ssl: SslMode::Off,
+            ssh: None,
         }
     }
 
@@ -267,7 +333,7 @@ mod tests {
         let d = tempdir();
         let json = r#"{"version":1,"future":true,"groups":[],"connections":[
             {"id":"a","name":"Pg","engine":"postgres","host":"localhost","port":5432,
-             "ssh":{"host":"bastion","port":22}}]}"#;
+             "tunnel":{"host":"bastion","port":22}}]}"#;
         std::fs::write(d.path().join("connections.json"), json).unwrap();
         let s = Store::load(d.path());
         assert_eq!(s.connections().len(), 1);
@@ -301,5 +367,68 @@ mod tests {
             std::fs::read_to_string(d.path().join("connections.json")).unwrap(),
             "{ pas du json"
         );
+    }
+
+    #[test]
+    fn legacy_ssl_bool_is_read() {
+        let d = tempdir();
+        let json = r#"{"version":1,"groups":[],"connections":[
+            {"id":"a","name":"A","engine":"postgres","ssl":true},
+            {"id":"b","name":"B","engine":"mysql","ssl":false}]}"#;
+        std::fs::write(d.path().join("connections.json"), json).unwrap();
+        let s = Store::load(d.path());
+        assert_eq!(s.connections().len(), 2);
+        assert_eq!(s.connections()[0].ssl, SslMode::Verify);
+        assert_eq!(s.connections()[1].ssl, SslMode::Off);
+        assert_eq!(s.connections()[0].ssh, None);
+    }
+
+    #[test]
+    fn ssl_mode_and_ssh_roundtrip() {
+        let d = tempdir();
+        let mut s = Store::load(d.path());
+        let mut cfg = sqlite_cfg("a", "Pg");
+        cfg.ssl = SslMode::NoVerify;
+        cfg.ssh = Some(SshConfig {
+            host: "bastion".into(),
+            port: None,
+            user: "me".into(),
+            auth: SshAuth::Key { path: "/k".into() },
+        });
+        s.upsert_connection(cfg.clone());
+        s.save().unwrap();
+        let raw = std::fs::read_to_string(d.path().join("connections.json")).unwrap();
+        let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains(r#""ssl":"no_verify""#), "{raw}");
+        assert!(
+            compact.contains(r#""auth":{"method":"key","path":"/k"}"#),
+            "{raw}"
+        );
+        assert_eq!(Store::load(d.path()).connections()[0], cfg);
+    }
+
+    #[test]
+    fn saves_version_2() {
+        let d = tempdir();
+        Store::load(d.path()).save().unwrap();
+        let raw = std::fs::read_to_string(d.path().join("connections.json")).unwrap();
+        let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains(r#""version":2"#), "{raw}");
+    }
+
+    #[test]
+    fn newer_version_is_never_overwritten() {
+        let d = tempdir();
+        let json = r#"{"version":3,"groups":[],"connections":[
+            {"id":"a","name":"Pg","engine":"postgres","ssl":"verify"}]}"#;
+        let path = d.path().join("connections.json");
+        std::fs::write(&path, json).unwrap();
+        let s = Store::load(d.path());
+        assert_eq!(s.connections().len(), 1);
+        match s.save() {
+            Err(CoreError::Io(m)) => assert!(m.contains("version plus récente"), "{m}"),
+            other => panic!("attendu Io, obtenu {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), json.as_bytes());
     }
 }
