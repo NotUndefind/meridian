@@ -7,7 +7,7 @@ pub mod sqlite;
 pub const SELF_SIGNED_HINT: &str =
     "Si le serveur utilise un certificat auto-signé, choisis « SSL sans vérification ».";
 
-pub use connect::connect;
+pub use connect::{connect, Connected, Credentials};
 
 use async_trait::async_trait;
 

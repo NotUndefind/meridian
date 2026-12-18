@@ -5,10 +5,13 @@ mod common;
 
 use std::time::Duration;
 
+use meridian_core::driver::connect::Credentials;
 use meridian_core::driver::mysql::MySqlDriver;
 use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::error::CoreError;
+use meridian_core::session::SessionManager;
 use meridian_core::ssh::{open_tunnel, HostKeyFiles, HostKeyInfo, Tunnel};
+use meridian_core::store::{ConnectionConfig, SslMode};
 use meridian_core::store::{SshAuth, SshConfig};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
@@ -237,6 +240,123 @@ async fn drop_outside_runtime_closes_session() {
         matches!(read, Ok(Ok(0)) | Ok(Err(_))),
         "le client relayé est resté ouvert après drop : {read:?}"
     );
+    assert!(
+        TcpStream::connect(addr).await.is_err(),
+        "le port {addr} écoute encore"
+    );
+}
+
+fn through_ssh(
+    base: (ConnectionConfig, Option<String>),
+    host: &str,
+    port: u16,
+    ssh: SshConfig,
+) -> (ConnectionConfig, Option<String>) {
+    let (cfg, pw) = base;
+    (
+        ConnectionConfig {
+            host: Some(host.into()),
+            port: Some(port),
+            ssl: SslMode::Off,
+            ssh: Some(ssh),
+            ..cfg
+        },
+        pw,
+    )
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn postgres_session_through_ssh_serves_two_databases() {
+    let dir = TempDir::new().unwrap();
+    let files = trusted_host_keys(dir.path()).await;
+    let (cfg, pw) = through_ssh(pg_config(), "postgres", 5432, ssh_config(SshAuth::Password));
+    let m = SessionManager::new();
+    let id = m
+        .open(
+            &cfg,
+            Credentials {
+                db_password: pw,
+                ssh_secret: Some("meridian".into()),
+            },
+            &files,
+        )
+        .await
+        .expect("session");
+    let driver = m.driver(&id).await.unwrap();
+    driver.objects("meridian").await.expect("meridian");
+    driver
+        .objects("meridian_other")
+        .await
+        .expect("meridian_other");
+    m.close(&id).await;
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_session_through_ssh_with_key() {
+    use meridian_core::model::{PageQuery, Sort, TableRef};
+    let dir = TempDir::new().unwrap();
+    let files = trusted_host_keys(dir.path()).await;
+    let ssh = ssh_config(SshAuth::Key {
+        path: fixture("id_ed25519"),
+    });
+    let (cfg, pw) = through_ssh(mysql_config(), "mysql", 3306, ssh);
+    let m = SessionManager::new();
+    let id = m
+        .open(
+            &cfg,
+            Credentials {
+                db_password: pw,
+                ssh_secret: None,
+            },
+            &files,
+        )
+        .await
+        .expect("session");
+    let driver = m.driver(&id).await.unwrap();
+    let page = driver
+        .page(&PageQuery {
+            table: TableRef {
+                database: Some("meridian".into()),
+                schema: None,
+                name: "tricky".into(),
+            },
+            sort: vec![Sort {
+                column: "id".into(),
+                descending: false,
+            }],
+            offset: 0,
+            limit: 10,
+        })
+        .await
+        .expect("page");
+    assert!(!page.rows.is_empty());
+    m.close(&id).await;
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn closing_session_closes_tunnel() {
+    let dir = TempDir::new().unwrap();
+    let files = trusted_host_keys(dir.path()).await;
+    let (cfg, pw) = through_ssh(pg_config(), "postgres", 5432, ssh_config(SshAuth::Password));
+    let m = SessionManager::new();
+    let id = m
+        .open(
+            &cfg,
+            Credentials {
+                db_password: pw,
+                ssh_secret: Some("meridian".into()),
+            },
+            &files,
+        )
+        .await
+        .expect("session");
+    let addr = m.tunnel_addr(&id).await.expect("tunnel");
+    TcpStream::connect(addr).await.expect("tunnel ouvert");
+    m.close(&id).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         TcpStream::connect(addr).await.is_err(),
         "le port {addr} écoute encore"

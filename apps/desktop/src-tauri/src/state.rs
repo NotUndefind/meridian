@@ -3,10 +3,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use meridian_core::driver::connect::Credentials;
 use meridian_core::error::CoreError;
 use meridian_core::model::{Page, PageQuery, RowCount, SchemaObjects, TableRef};
 use meridian_core::secrets::{db_password_key, KeychainSecrets, SecretStore};
 use meridian_core::session::SessionManager;
+use meridian_core::ssh::HostKeyFiles;
 use meridian_core::store::{ConnectionConfig, Engine, Group, Store};
 use meridian_core::url::{self, ParsedUrl};
 use serde::Serialize;
@@ -33,12 +35,14 @@ pub struct AppState {
     store: Mutex<Store>,
     sessions: SessionManager,
     secrets: Arc<dyn SecretStore>,
+    dir: PathBuf,
 }
 
 impl AppState {
     pub fn new(dir: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             store: Mutex::new(Store::load(&dir)),
+            dir,
             sessions: SessionManager::new(),
             secrets,
         }
@@ -47,6 +51,10 @@ impl AppState {
     /// État de production : mots de passe dans le Trousseau macOS.
     pub fn load(dir: PathBuf) -> Self {
         Self::new(dir, Arc::new(KeychainSecrets))
+    }
+
+    fn host_keys(&self) -> HostKeyFiles {
+        HostKeyFiles::system(&self.dir)
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -132,8 +140,12 @@ impl AppState {
             other => other.filter(|p| !p.is_empty()),
         };
         // Le driver est lâché aussitôt : aucune session n'est créée.
-        let driver = meridian_core::driver::connect(&c, password).await?;
-        drop(driver);
+        let creds = Credentials {
+            db_password: password,
+            ssh_secret: None,
+        };
+        let connected = meridian_core::driver::connect(&c, creds, &self.host_keys()).await?;
+        drop(connected);
         Ok(())
     }
 
@@ -177,7 +189,11 @@ impl AppState {
         // Le verrou est relâché avant tout `.await`.
         let cfg = self.find_connection(connection_id)?;
         let password = self.stored_password(&cfg)?;
-        Ok(self.sessions.open(&cfg, password).await?)
+        let creds = Credentials {
+            db_password: password,
+            ssh_secret: None,
+        };
+        Ok(self.sessions.open(&cfg, creds, &self.host_keys()).await?)
     }
 
     pub async fn disconnect(&self, session_id: &str) {

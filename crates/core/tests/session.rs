@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use meridian_core::driver::connect::connect_with_timeout;
+use meridian_core::driver::connect::{connect_with_timeout, Credentials};
 use meridian_core::error::CoreError;
 use meridian_core::session::SessionManager;
-use meridian_core::store::{ConnectionConfig, Engine, SslMode};
+use meridian_core::ssh::HostKeyFiles;
+use meridian_core::store::{ConnectionConfig, Engine, SshAuth, SshConfig, SslMode};
 use tempfile::TempDir;
 
 fn base_cfg(engine: Engine) -> ConnectionConfig {
@@ -39,6 +40,22 @@ fn pg_cfg_at(host: &str, port: u16) -> ConnectionConfig {
     }
 }
 
+fn keys() -> HostKeyFiles {
+    HostKeyFiles {
+        user: None,
+        app: std::env::temp_dir().join("meridian-test-known_hosts"),
+    }
+}
+
+fn ssh_to(port: u16) -> SshConfig {
+    SshConfig {
+        host: "127.0.0.1".into(),
+        port: Some(port),
+        user: "u".into(),
+        auth: SshAuth::Password,
+    }
+}
+
 /// Crée une base SQLite temporaire ; le `TempDir` doit rester vivant.
 fn fixture_path() -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -54,7 +71,10 @@ fn fixture_path() -> (TempDir, PathBuf) {
 async fn open_then_use_then_close() {
     let (_dir, path) = fixture_path();
     let m = SessionManager::new();
-    let id = m.open(&sqlite_cfg(&path), None).await.unwrap();
+    let id = m
+        .open(&sqlite_cfg(&path), Credentials::default(), &keys())
+        .await
+        .unwrap();
     assert_eq!(
         m.driver(&id).await.unwrap().databases().await.unwrap(),
         vec!["main"]
@@ -68,8 +88,14 @@ async fn open_then_use_then_close() {
 async fn two_sessions_are_independent() {
     let (_dir, path) = fixture_path();
     let m = SessionManager::new();
-    let a = m.open(&sqlite_cfg(&path), None).await.unwrap();
-    let b = m.open(&sqlite_cfg(&path), None).await.unwrap();
+    let a = m
+        .open(&sqlite_cfg(&path), Credentials::default(), &keys())
+        .await
+        .unwrap();
+    let b = m
+        .open(&sqlite_cfg(&path), Credentials::default(), &keys())
+        .await
+        .unwrap();
     assert_ne!(a, b);
     m.close(&a).await;
     assert!(matches!(m.driver(&a).await, Err(CoreError::NotFound(_))));
@@ -85,7 +111,11 @@ async fn closed_port_is_connection_error() {
     };
     let start = Instant::now();
     let r = SessionManager::new()
-        .open(&pg_cfg_at("127.0.0.1", port), None)
+        .open(
+            &pg_cfg_at("127.0.0.1", port),
+            Credentials::default(),
+            &keys(),
+        )
         .await;
     assert!(matches!(r, Err(CoreError::Connection(_))));
     assert!(start.elapsed() < Duration::from_secs(5));
@@ -102,7 +132,8 @@ async fn connect_times_out_on_silent_server() {
     let start = Instant::now();
     let r = connect_with_timeout(
         &pg_cfg_at("127.0.0.1", port),
-        None,
+        Credentials::default(),
+        &keys(),
         Duration::from_millis(300),
     )
     .await;
@@ -114,7 +145,9 @@ async fn connect_times_out_on_silent_server() {
 async fn network_engine_without_host_is_invalid() {
     let cfg = base_cfg(Engine::MySql);
     assert!(matches!(
-        SessionManager::new().open(&cfg, None).await,
+        SessionManager::new()
+            .open(&cfg, Credentials::default(), &keys())
+            .await,
         Err(CoreError::Invalid(_))
     ));
 }
@@ -123,7 +156,9 @@ async fn network_engine_without_host_is_invalid() {
 async fn sqlite_without_file_is_connection_error() {
     let cfg = base_cfg(Engine::Sqlite);
     assert!(matches!(
-        SessionManager::new().open(&cfg, None).await,
+        SessionManager::new()
+            .open(&cfg, Credentials::default(), &keys())
+            .await,
         Err(CoreError::Connection(_))
     ));
 }
@@ -132,8 +167,55 @@ async fn sqlite_without_file_is_connection_error() {
 async fn sqlite_missing_file_error_mentions_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("absent.db");
-    match SessionManager::new().open(&sqlite_cfg(&path), None).await {
+    match SessionManager::new()
+        .open(&sqlite_cfg(&path), Credentials::default(), &keys())
+        .await
+    {
         Err(CoreError::Connection(msg)) => assert!(msg.contains("absent.db"), "{msg}"),
         other => panic!("attendu Connection, obtenu {:?}", other.map(|_| ())),
     }
+}
+
+#[tokio::test]
+async fn sqlite_ignores_ssh_settings() {
+    let (_dir, path) = fixture_path();
+    let cfg = ConnectionConfig {
+        ssh: Some(ssh_to(1)),
+        ..sqlite_cfg(&path)
+    };
+    let m = SessionManager::new();
+    let id = m.open(&cfg, Credentials::default(), &keys()).await.unwrap();
+    assert!(m.tunnel_addr(&id).await.is_none());
+    assert!(m.driver(&id).await.is_ok());
+}
+
+#[tokio::test]
+async fn silent_ssh_server_times_out() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _held = l.accept().await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    let cfg = ConnectionConfig {
+        ssh: Some(ssh_to(port)),
+        ..pg_cfg_at("db.internal", 5432)
+    };
+    let start = Instant::now();
+    let r = connect_with_timeout(
+        &cfg,
+        Credentials::default(),
+        &keys(),
+        Duration::from_millis(200),
+    )
+    .await;
+    match r {
+        Err(CoreError::Connection(m)) => {
+            assert!(m.contains("Délai de connexion dépassé"), "{m}");
+            assert!(m.contains("db.internal:5432"), "{m}");
+            assert!(m.contains(&format!("via SSH 127.0.0.1:{port}")), "{m}");
+        }
+        other => panic!("attendu Connection, obtenu {:?}", other.map(|_| ())),
+    }
+    assert!(start.elapsed() < Duration::from_secs(3));
 }
