@@ -5,12 +5,12 @@
 //    remplace la cible en attente : les positions intermédiaires d'un glissement ne sont jamais demandées ;
 //  - au plus maxPages pages en mémoire : on libère les plus éloignées de la dernière plage demandée ;
 //    la fin connue de la table (rowCount) survit à l'éviction ;
-//  - changer le tri vide le cache et invalide la requête en vol : sa réponse est ignorée ;
+//  - changer le tri ou les filtres vide le cache et invalide la requête en vol : sa réponse est ignorée ;
 //  - `error` garde l'échec de la dernière page demandée jusqu'à une page réussie, retry() ou un tri.
 
 /**
- * fetchPage(offset, limit, sort) → Promise<{ columns, rows, offset, has_more }>
- * fetchCount() → Promise<{ rows, estimated }> ; onError(err) est appelé si le comptage échoue.
+ * fetchPage(offset, limit, sort, filters) → Promise<{ columns, rows, offset, has_more }>
+ * fetchCount(filters) → Promise<{ rows, estimated }> ; onError(err) est appelé si le comptage échoue.
  */
 export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPages = 10, onError = () => {} }) {
   const listeners = new Set();
@@ -21,6 +21,8 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
   let focus = [0, 0];        // dernière plage demandée (sert à choisir les pages à libérer)
   let columns = [];
   let sort = [];
+  let filters = [];
+  let countGen = 0;          // incrémenté à chaque comptage lancé : seule la dernière réponse compte
   let total = null;
   let totalEstimated = false; // le total vient des statistiques du moteur
   let knownEnd = 0;          // fin de la plus haute page chargée (lignes atteintes)
@@ -29,9 +31,34 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
 
   const emit = () => { for (const cb of listeners) cb(); };
 
-  Promise.resolve()
-    .then(fetchCount)
-    .then((c) => { total = c.rows; totalEstimated = c.estimated; emit(); }, onError);
+  function recount() {
+    const mine = ++countGen;
+    total = null;
+    totalEstimated = false;
+    Promise.resolve()
+      .then(() => fetchCount(filters))
+      .then((c) => {
+        if (mine !== countGen) return;
+        total = c.rows; totalEstimated = c.estimated; emit();
+      }, (err) => { if (mine === countGen) onError(err); });
+  }
+
+  /** Repart de zéro : invalide la requête en vol, vide le cache, relance le comptage si `recount`. */
+  function reset({ recount: again }) {
+    generation++;
+    busy = false;
+    const abandoned = target;
+    target = null;
+    settle(abandoned);
+    pages = new Map();
+    knownEnd = 0;
+    endOffset = null;
+    error = null;
+    if (again) recount();
+    emit();
+  }
+
+  recount();
 
   // Un total estimé (statistiques du moteur) peut être trop bas : il ne borne pas les demandes.
   function lastRow() {
@@ -85,7 +112,7 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
         }
         let page;
         try {
-          page = await fetchPage(index * pageSize, pageSize, sort);
+          page = await fetchPage(index * pageSize, pageSize, sort, filters);
         } catch (err) {
           if (gen !== generation) return;
           if (target?.wanted.includes(index)) {
@@ -143,6 +170,7 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
     get totalEstimated() { return totalEstimated; },
     get columns() { return columns; },
     get sort() { return sort; },
+    get filters() { return filters; },
     get error() { return error; },
     /** Oublie l'échec précédent : les abonnés redemandent alors leurs lignes. */
     retry() {
@@ -155,16 +183,16 @@ export function createGridModel({ fetchPage, fetchCount, pageSize = 300, maxPage
       if (!current) sort = [{ column, descending: false }];
       else if (!current.descending) sort = [{ column, descending: true }];
       else sort = [];
-      generation++;
-      busy = false;
-      const abandoned = target;
-      target = null;
-      settle(abandoned);
-      pages = new Map();
-      knownEnd = 0;
-      endOffset = null;
-      error = null;
-      emit();
+      reset({ recount: false });
+    },
+    /** Nouveaux filtres : vide le cache, invalide la requête en vol et relance le comptage. */
+    setFilters(next) {
+      filters = next;
+      reset({ recount: true });
+    },
+    /** Mêmes tri et filtres, données rechargées (après une sauvegarde). */
+    reload() {
+      reset({ recount: true });
     },
     onChange(cb) {
       listeners.add(cb);
