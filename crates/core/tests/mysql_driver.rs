@@ -62,7 +62,8 @@ async fn objects_lists_tables_then_views() {
             .iter()
             // Les tables `edit_*`, `q_*` et `s6_*` sont créées par les autres tests.
             .filter(|o| {
-                !o.name.starts_with("edit_")
+                o.kind != ObjectKind::Function
+                    && !o.name.starts_with("edit_")
                     && !o.name.starts_with("q_")
                     && !o.name.starts_with("s6_")
             })
@@ -1078,5 +1079,53 @@ async fn mysql_structure_check_is_scoped_to_table() {
         names.dedup();
         assert_eq!(before, names.len(), "{server} doublons {checks:?}");
         assert!(checks.iter().any(|c| c.name == n1), "{server} {checks:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_objects_list_routines() {
+    for (server, cfg, pw) in servers() {
+        let objs = driver(&cfg, &pw).await.objects("meridian").await.unwrap();
+        let mut fns: Vec<_> = objs[0]
+            .objects
+            .iter()
+            .filter(|o| o.kind == ObjectKind::Function)
+            .map(|o| (o.name.as_str(), o.detail.as_deref()))
+            .collect();
+        fns.sort();
+        assert_eq!(
+            fns,
+            [("add_one", Some("FUNCTION")), ("touch", Some("PROCEDURE"))],
+            "{server}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_function_ddl() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let t = |n: &str| TableRef {
+            database: Some("meridian".into()),
+            schema: None,
+            name: n.into(),
+        };
+        let f = d
+            .function_ddl(&t("add_one"), Some("FUNCTION"))
+            .await
+            .unwrap();
+        assert!(f.contains("FUNCTION `add_one`"), "{server}: {f}");
+        assert!(f.ends_with(';'), "{server}: {f}");
+        let p = d
+            .function_ddl(&t("touch"), Some("PROCEDURE"))
+            .await
+            .unwrap();
+        assert!(p.contains("PROCEDURE `touch`"), "{server}: {p}");
+        for bad in [None, Some("TRIGGER")] {
+            let err = d.function_ddl(&t("touch"), bad).await.unwrap_err();
+            assert!(matches!(err, CoreError::Query(_)), "{server}: {err:?}");
+        }
     }
 }

@@ -10,4 +10,8 @@ CREATE SCHEMA billing; CREATE TABLE billing.invoices (id int);
 CREATE VIEW v_tricky AS SELECT id FROM tricky; CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x;
 CREATE TABLE parted (id int) PARTITION BY RANGE (id); CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM (0) TO (10);
 CREATE TABLE big AS SELECT g AS id FROM generate_series(1, 1200000) g; ANALYZE big;
+CREATE FUNCTION add_one(i int) RETURNS int LANGUAGE sql AS 'SELECT i + 1';
+CREATE FUNCTION add_one(t text) RETURNS text LANGUAGE sql AS 'SELECT t || ''1''';
+CREATE PROCEDURE touch() LANGUAGE sql AS 'SELECT 1';
+CREATE AGGREGATE my_sum(int) (SFUNC = int4pl, STYPE = int);
 CREATE DATABASE meridian_other;

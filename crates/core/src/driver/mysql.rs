@@ -313,6 +313,26 @@ fn to_params(params: &[Option<String>]) -> Params {
     )
 }
 
+/// Fonctions et procédures de `database`, `detail` = `FUNCTION` ou `PROCEDURE`.
+async fn routines(conn: &mut Conn, database: &str) -> Result<Vec<DbObject>> {
+    let rows: Vec<(String, String)> = conn
+        .exec(
+            "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES \
+             WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME, ROUTINE_TYPE",
+            (database,),
+        )
+        .await
+        .map_err(query_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, ty)| DbObject {
+            name,
+            kind: ObjectKind::Function,
+            detail: Some(ty),
+        })
+        .collect())
+}
+
 fn query_err(e: mysql_async::Error) -> CoreError {
     match e {
         mysql_async::Error::Server(s) => CoreError::Query(s.message),
@@ -363,6 +383,7 @@ impl Driver for MySqlDriver {
         objects.sort_by(|a, b| {
             (a.kind == ObjectKind::View, &a.name).cmp(&(b.kind == ObjectKind::View, &b.name))
         });
+        objects.extend(routines(&mut conn, database).await?);
         Ok(vec![SchemaObjects {
             schema: None,
             objects,
@@ -460,6 +481,39 @@ impl Driver for MySqlDriver {
     async fn structure(&self, t: &TableRef) -> Result<TableStructure> {
         let mut conn = self.conn().await?;
         structure::read(&mut conn, t).await
+    }
+
+    async fn function_ddl(&self, f: &TableRef, detail: Option<&str>) -> Result<String> {
+        let kind = match detail {
+            Some(k @ ("FUNCTION" | "PROCEDURE")) => k,
+            _ => {
+                return Err(CoreError::Query(
+                    "Type de routine inconnu : FUNCTION ou PROCEDURE attendu.".into(),
+                ))
+            }
+        };
+        let mut conn = self.conn().await?;
+        let row: Option<Row> = conn
+            .query_first(format!("SHOW CREATE {kind} {}", qualified_table(&MySql, f)))
+            .await
+            .map_err(query_err)?;
+        let not_found = || CoreError::NotFound(format!("Fonction introuvable : {}", f.name));
+        let row = row.ok_or_else(not_found)?;
+        // NULL quand l'utilisateur n'est ni le définisseur ni autorisé (SHOW_ROUTINE).
+        let ddl = row
+            .get_opt::<Option<String>, _>(2)
+            .and_then(|v| v.ok())
+            .flatten();
+        let Some(mut ddl) = ddl else {
+            return Err(CoreError::Query(format!(
+                "Définition de « {} » illisible : droits insuffisants (SHOW_ROUTINE).",
+                f.name
+            )));
+        };
+        if !ddl.trim_end().ends_with(';') {
+            ddl.push(';');
+        }
+        Ok(ddl)
     }
 
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {

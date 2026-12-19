@@ -6,6 +6,8 @@ INSERT INTO tricky VALUES (1, 18446744073709551615, 12345678901234567890.1234567
   '2026-01-02 03:04:05.123456', '-838:59:59', '2026-01-02', 'ok', 'émoji 🚀', 1, 'r');
 INSERT INTO tricky (id, b) VALUES (2, REPEAT(x'ab', 5000000));
 CREATE VIEW v_tricky AS SELECT id FROM tricky;
+CREATE DEFINER = 'meridian'@'%' FUNCTION add_one(i INT) RETURNS INT DETERMINISTIC RETURN i + 1;
+CREATE DEFINER = 'meridian'@'%' PROCEDURE touch() SELECT 1;
 CREATE DATABASE meridian_other;
 -- L'utilisateur de test ne voit que les bases sur lesquelles il a des droits.
 GRANT ALL ON meridian_other.* TO 'meridian'@'%';

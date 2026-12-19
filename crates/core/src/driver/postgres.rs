@@ -380,6 +380,38 @@ fn connection_err(address: &str, e: tokio_postgres::Error) -> CoreError {
     }
 }
 
+/// Ajoute aux schémas les fonctions et procédures (hors agrégats et extensions),
+/// une entrée par surcharge, `detail` = arguments d'identité.
+async fn push_functions(client: &Client, out: &mut [SchemaObjects]) -> Result<()> {
+    let rows = client
+        .query(
+            "SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid) \
+             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE p.prokind IN ('f', 'p') \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
+               AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e') \
+             ORDER BY n.nspname COLLATE \"C\", p.proname COLLATE \"C\", pg_get_function_identity_arguments(p.oid) COLLATE \"C\"",
+            &[],
+        )
+        .await
+        .map_err(query_err)?;
+    for r in &rows {
+        let schema: String = r.get(0);
+        if let Some(s) = out
+            .iter_mut()
+            .find(|s| s.schema.as_deref() == Some(&schema))
+        {
+            s.objects.push(DbObject {
+                name: r.get(1),
+                kind: ObjectKind::Function,
+                detail: Some(r.get(2)),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn query_err(e: tokio_postgres::Error) -> CoreError {
     CoreError::Query(server_message(&e))
 }
@@ -464,6 +496,7 @@ impl Driver for PostgresDriver {
                 });
             }
         }
+        push_functions(&client, &mut out).await?;
         Ok(out)
     }
 
@@ -753,6 +786,33 @@ impl Driver for PostgresDriver {
             foreign_keys,
             constraints,
             ddl,
+        })
+    }
+
+    async fn function_ddl(&self, f: &TableRef, detail: Option<&str>) -> Result<String> {
+        let client = self.client_for(f, Purpose::Browse).await?;
+        let detail = detail.unwrap_or("");
+        // `to_regprocedure` refuse les noms d'arguments (« t text ») que renvoie `detail` :
+        // on compare donc directement aux arguments d'identité.
+        let def: Option<String> = client
+            .query_opt(
+                "SELECT pg_get_functiondef(p.oid) FROM pg_proc p \
+                 JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.prokind IN ('f', 'p') \
+                   AND n.nspname = COALESCE($1::text, current_schema()) \
+                   AND p.proname = $2::text \
+                   AND pg_get_function_identity_arguments(p.oid) = $3::text",
+                &[&f.schema, &f.name, &detail],
+            )
+            .await
+            .map_err(query_err)?
+            .map(|r| r.get(0));
+        def.ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "Fonction introuvable : {}.{}({detail})",
+                f.schema.as_deref().unwrap_or("?"),
+                f.name
+            ))
         })
     }
 

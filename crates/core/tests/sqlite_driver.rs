@@ -737,3 +737,23 @@ async fn sqlite_structure_composite_and_implicit_foreign_keys() {
     assert_eq!(imp.ref_table.name, "p1");
     assert_eq!(imp.ref_columns, ["id"]);
 }
+
+#[tokio::test]
+async fn sqlite_objects_have_no_functions() {
+    let (_dir, drv) = fixture("CREATE TABLE t (id INTEGER); CREATE VIEW v AS SELECT id FROM t;");
+    let objs = drv.objects("main").await.unwrap();
+    assert!(objs[0]
+        .objects
+        .iter()
+        .all(|o| o.kind != ObjectKind::Function));
+}
+
+#[tokio::test]
+async fn sqlite_function_ddl_is_error() {
+    let (_dir, drv) = fixture("CREATE TABLE t (id INTEGER);");
+    let err = drv.function_ddl(&table("f"), None).await.unwrap_err();
+    assert_eq!(
+        err,
+        CoreError::Unsupported("SQLite n'a pas de fonctions stockées.".into())
+    );
+}

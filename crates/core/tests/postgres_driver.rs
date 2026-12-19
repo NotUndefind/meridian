@@ -60,7 +60,10 @@ async fn objects_lists_user_schemas_only() {
         .objects
         .iter()
         .filter(|o| {
-            !o.name.starts_with("edit_") && !o.name.starts_with("q_") && !o.name.starts_with("s6_")
+            o.kind != ObjectKind::Function
+                && !o.name.starts_with("edit_")
+                && !o.name.starts_with("q_")
+                && !o.name.starts_with("s6_")
         })
         .map(|o| (o.name.as_str(), o.kind))
         .collect();
@@ -1065,4 +1068,79 @@ async fn pg_structure_unknown_table_is_not_found() {
         .await
         .unwrap_err();
     assert!(matches!(err, CoreError::NotFound(_)), "{err:?}");
+}
+
+fn fns(objs: &[meridian_core::model::SchemaObjects]) -> Vec<(String, Option<String>)> {
+    let public = objs
+        .iter()
+        .find(|s| s.schema.as_deref() == Some("public"))
+        .unwrap();
+    let mut v: Vec<_> = public
+        .objects
+        .iter()
+        .filter(|o| o.kind == ObjectKind::Function && !o.name.starts_with("edit_"))
+        .map(|o| (o.name.clone(), o.detail.clone()))
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_objects_list_functions_with_overloads() {
+    let _g = BACKENDS.read().await;
+    let objs = driver().await.objects("meridian").await.unwrap();
+    assert_eq!(
+        fns(&objs),
+        [
+            ("add_one".to_string(), Some("i integer".to_string())),
+            ("add_one".to_string(), Some("t text".to_string())),
+            ("touch".to_string(), Some(String::new())),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_function_ddl_picks_the_overload() {
+    let _g = BACKENDS.read().await;
+    let ddl = driver()
+        .await
+        .function_ddl(&table("public", "add_one"), Some("t text"))
+        .await
+        .unwrap();
+    assert!(
+        ddl.contains("CREATE OR REPLACE FUNCTION public.add_one(t text)"),
+        "{ddl}"
+    );
+    assert!(ddl.contains("RETURNS text"), "{ddl}");
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_function_ddl_procedure() {
+    let _g = BACKENDS.read().await;
+    let ddl = driver()
+        .await
+        .function_ddl(&table("public", "touch"), Some(""))
+        .await
+        .unwrap();
+    assert!(
+        ddl.contains("CREATE OR REPLACE PROCEDURE public.touch()"),
+        "{ddl}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_function_ddl_unknown_is_error() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    for detail in ["x date", "((("] {
+        let err = d
+            .function_ddl(&table("public", "add_one"), Some(detail))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::NotFound(_)), "{detail}: {err:?}");
+    }
 }

@@ -30,6 +30,8 @@ pub trait Driver: Send + Sync {
     async fn primary_key(&self, t: &TableRef) -> Result<Vec<String>>;
     /// Structure d'une table ou d'une vue (vue : `indexes`, `foreign_keys`, `constraints` vides).
     async fn structure(&self, t: &TableRef) -> Result<TableStructure>;
+    /// DDL (`CREATE …`) d'une fonction ou procédure. `f.name` = nom, `detail` = `DbObject.detail`.
+    async fn function_ddl(&self, f: &TableRef, detail: Option<&str>) -> Result<String>;
     /// Applique `changes` dans l'ordre, en une transaction. Update/Delete doivent
     /// toucher exactement 1 ligne, sinon rollback et `CoreError::Query`.
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()>;

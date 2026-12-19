@@ -682,6 +682,12 @@ impl Driver for SqliteDriver {
         self.with_conn(move |conn| read_structure(conn, &t)).await
     }
 
+    async fn function_ddl(&self, _f: &TableRef, _detail: Option<&str>) -> Result<String> {
+        Err(CoreError::Unsupported(
+            "SQLite n'a pas de fonctions stockées.".into(),
+        ))
+    }
+
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
