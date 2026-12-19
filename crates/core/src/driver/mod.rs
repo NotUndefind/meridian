@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use crate::error::{CoreError, Result};
 use crate::model::{
     Change, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount, SchemaObjects, TableRef,
+    TableStructure,
 };
 use crate::sql::Dialect;
 
@@ -27,6 +28,8 @@ pub trait Driver: Send + Sync {
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount>;
     /// Colonnes de la clé primaire, dans l'ordre ; vide pour une vue ou une table sans clé.
     async fn primary_key(&self, t: &TableRef) -> Result<Vec<String>>;
+    /// Structure d'une table ou d'une vue (vue : `indexes`, `foreign_keys`, `constraints` vides).
+    async fn structure(&self, t: &TableRef) -> Result<TableStructure>;
     /// Applique `changes` dans l'ordre, en une transaction. Update/Delete doivent
     /// toucher exactement 1 ligne, sinon rollback et `CoreError::Query`.
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()>;

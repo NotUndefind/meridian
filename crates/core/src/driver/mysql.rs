@@ -20,7 +20,7 @@ use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
     Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, QueryChannel,
-    QueryResult, RowCount, SchemaObjects, TableRef, Value,
+    QueryResult, RowCount, SchemaObjects, TableRef, TableStructure, Value,
 };
 use crate::sql::{
     build_change, count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection,
@@ -356,6 +356,7 @@ impl Driver for MySqlDriver {
                 } else {
                     ObjectKind::Table
                 },
+                detail: None,
             })
             .collect();
         objects.sort_by(|a, b| {
@@ -453,6 +454,10 @@ impl Driver for MySqlDriver {
         )
         .await
         .map_err(query_err)
+    }
+
+    async fn structure(&self, _t: &TableRef) -> Result<TableStructure> {
+        Err(CoreError::Unsupported("Structure non disponible.".into()))
     }
 
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {

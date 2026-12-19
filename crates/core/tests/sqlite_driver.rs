@@ -586,3 +586,93 @@ async fn close_all_channels_interrupts_every_channel() {
     let r = drv.run(&ch("q1"), "SELECT 1", 1000).await.unwrap();
     assert_eq!(r.rows[0][0], Value::Int(1));
 }
+
+const STRUCT_SCHEMA: &str = "
+    CREATE TABLE parent (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+    CREATE TABLE child (a INTEGER, b INTEGER, label TEXT NOT NULL DEFAULT 'x', total INTEGER GENERATED ALWAYS AS (a + b) VIRTUAL,
+      pid INTEGER REFERENCES parent(id) ON DELETE CASCADE, CHECK (a >= 0), PRIMARY KEY (a, b));
+    CREATE INDEX child_label_partial ON child(label) WHERE label <> '';
+    CREATE VIEW v_child AS SELECT a FROM child;";
+
+#[tokio::test]
+async fn sqlite_structure_columns() {
+    let (_dir, drv) = fixture(STRUCT_SCHEMA);
+    let s = drv.structure(&table("child")).await.unwrap();
+    let names: Vec<&str> = s.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["a", "b", "label", "total", "pid"]);
+    assert!(s.columns[0].primary_key && s.columns[1].primary_key);
+    assert!(!s.columns[4].primary_key);
+    let label = &s.columns[2];
+    assert!(!label.nullable);
+    assert_eq!(label.default.as_deref(), Some("'x'"));
+    assert!(s.columns[3].generated.as_deref().unwrap().contains("a + b"));
+    assert!(s.columns[0].generated.is_none());
+    assert_eq!(s.columns[0].type_name, "INTEGER");
+}
+
+#[tokio::test]
+async fn sqlite_structure_indexes_and_partial() {
+    let (_dir, drv) = fixture(STRUCT_SCHEMA);
+    let s = drv.structure(&table("child")).await.unwrap();
+    let idx = s
+        .indexes
+        .iter()
+        .find(|i| i.name == "child_label_partial")
+        .unwrap();
+    assert_eq!(idx.columns, ["label"]);
+    assert!(!idx.unique);
+    assert!(idx.predicate.as_deref().unwrap().contains("label <> ''"));
+    let p = drv.structure(&table("parent")).await.unwrap();
+    let auto = p.indexes.iter().find(|i| i.columns == ["code"]).unwrap();
+    assert!(auto.unique);
+    assert!(auto.predicate.is_none());
+    assert!(p
+        .constraints
+        .iter()
+        .any(|c| c.kind == meridian_core::model::ConstraintKind::Unique
+            && c.definition == "UNIQUE (code)"));
+    assert!(s.constraints.iter().any(|c| c.kind
+        == meridian_core::model::ConstraintKind::PrimaryKey
+        && c.definition == "PRIMARY KEY (a, b)"));
+}
+
+#[tokio::test]
+async fn sqlite_structure_foreign_key() {
+    let (_dir, drv) = fixture(STRUCT_SCHEMA);
+    let s = drv.structure(&table("child")).await.unwrap();
+    assert_eq!(s.foreign_keys.len(), 1);
+    let fk = &s.foreign_keys[0];
+    assert_eq!(fk.columns, ["pid"]);
+    assert_eq!(fk.ref_table.name, "parent");
+    assert_eq!(fk.ref_columns, ["id"]);
+    assert_eq!(fk.on_delete, "CASCADE");
+    assert_eq!(fk.on_update, "NO ACTION");
+}
+
+#[tokio::test]
+async fn sqlite_structure_ddl_is_create_statement() {
+    let (_dir, drv) = fixture(STRUCT_SCHEMA);
+    let s = drv.structure(&table("child")).await.unwrap();
+    assert!(s.ddl.starts_with("CREATE TABLE child"), "{}", s.ddl);
+    assert!(s.ddl.ends_with(';'));
+    assert!(s.ddl.contains("CREATE INDEX child_label_partial"));
+}
+
+#[tokio::test]
+async fn sqlite_structure_view_has_columns_and_ddl_only() {
+    let (_dir, drv) = fixture(STRUCT_SCHEMA);
+    let s = drv.structure(&table("v_child")).await.unwrap();
+    let names: Vec<&str> = s.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["a"]);
+    assert!(s.indexes.is_empty() && s.foreign_keys.is_empty() && s.constraints.is_empty());
+    assert!(s.ddl.starts_with("CREATE VIEW v_child"), "{}", s.ddl);
+}
+
+#[tokio::test]
+async fn sqlite_structure_unknown_table_is_not_found() {
+    let (_dir, drv) = fixture(STRUCT_SCHEMA);
+    match drv.structure(&table("nope")).await {
+        Err(CoreError::NotFound(m)) => assert_eq!(m, "Table introuvable : nope"),
+        other => panic!("{other:?}"),
+    }
+}
