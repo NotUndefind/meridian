@@ -105,9 +105,9 @@ export function needsTextarea(column, original, text) {
 
 const onlyMeta = (e) => e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey;
 const noMods = (e) => !e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey;
-const SHORTCUTS = { s: 'save', z: 'undo', w: 'close', f: 'find', t: 'newQuery' };
+const SHORTCUTS = { s: 'save', z: 'undo', w: 'close', f: 'find', t: 'newQuery', 1: 'showData', 2: 'showStructure' };
 
-/** Raccourci global de l'espace de travail : 'save' | 'undo' | 'close' | 'find' | 'newQuery' | null. */
+/** Raccourci global de l'espace de travail : 'save' | 'undo' | 'close' | 'find' | 'newQuery' | 'showData' | 'showStructure' | null. */
 export function shortcut(e) {
   return onlyMeta(e) ? SHORTCUTS[e.key.toLowerCase()] ?? null : null;
 }

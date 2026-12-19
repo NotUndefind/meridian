@@ -6,7 +6,7 @@ import { foldText } from '../format.js';
 import { groupObjects } from '../sidebar-model.js';
 import { settingsButton } from './settings-sheet.js';
 
-const KIND_ICON = { table: 'table', view: 'eye' };
+const KIND_ICON = { table: 'table', view: 'eye', function: 'square-function' };
 
 /**
  * objects : [{ schema, name, kind, key }]. Callbacks : onOpen(object), onDisconnect(), onSelectDatabase(name).
@@ -41,11 +41,16 @@ export function createSidebar({ connection, onOpen, onDisconnect, onSelectDataba
     h('label', { class: 'search' }, h('span', { class: 'search-icon' }, icon('search', 14)), input),
     nav);
 
+  // PG : `nom(arguments)` distingue les surcharges ; MySQL : detail = FUNCTION | PROCEDURE (étiquette à part).
+  const objectLabel = (o) => o.kind === 'function' && o.detail && o.detail !== 'FUNCTION' && o.detail !== 'PROCEDURE'
+    ? `${o.name}(${o.detail})` : o.kind === 'function' && !o.detail && o.schema ? `${o.name}()` : o.name;
+
   const item = (o) => h('a', {
-    href: '#', class: `nav-item${o.key === activeKey ? ' is-active' : ''}`, title: o.name,
+    href: '#', class: `nav-item${o.key === activeKey ? ' is-active' : ''}`, title: objectLabel(o),
     'aria-current': o.key === activeKey ? 'page' : null,
     onClick: (e) => { e.preventDefault(); onOpen(o); },
-  }, h('span', { class: 'nav-icon' }, icon(KIND_ICON[o.kind] || 'table', 15)), h('span', { class: 'nav-label' }, o.name));
+  }, h('span', { class: 'nav-icon' }, icon(KIND_ICON[o.kind] || 'table', 15)), h('span', { class: 'nav-label' }, objectLabel(o)),
+  o.kind === 'function' && o.detail === 'PROCEDURE' ? h('span', { class: 'nav-tag' }, 'procédure') : null);
 
   function render() {
     const sections = groupObjects(objects, query)

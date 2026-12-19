@@ -445,3 +445,17 @@ html.is-browser .sidebar { background: var(--sidebar-fallback); }
 /* ---------- Réglages ---------- */
 .field-hint { font-size: var(--fs-xs); color: var(--ink-3); }
 .field-input--num { width: 110px; }
+
+/* ---------- Structure, DDL, fonctions ---------- */
+.nav-tag { flex: none; font-size: 10px; color: var(--ink-3); border: .5px solid var(--line-strong); border-radius: var(--r-xs); padding: 0 4px; }
+.ws-toolbar-title { font-size: var(--fs-md); font-weight: 500; color: var(--ink); font-family: var(--font-mono); }
+.struct-actions { display: inline-flex; gap: 6px; margin-left: 6px; }
+.struct-view, .ddl-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px 20px; background: var(--surface); -webkit-user-select: text; user-select: text; }
+.struct-section { margin-bottom: 18px; }
+.struct-title { margin: 0 0 6px; font-size: var(--fs-xs); font-weight: 600; color: var(--ink-3); }
+.struct-table { border-collapse: collapse; width: 100%; font-size: var(--fs-sm); }
+.struct-table th { text-align: left; font-weight: 500; color: var(--ink-3); padding: 4px 12px 4px 0; border-bottom: .5px solid var(--line-strong); white-space: nowrap; }
+.struct-table td { padding: 4px 12px 4px 0; border-bottom: .5px solid var(--line); font-family: var(--font-mono); max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ddl-block { margin: 0; padding: 10px 12px; font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.5; background: var(--surface-2); border-radius: var(--r-sm); white-space: pre; overflow: auto; -webkit-user-select: text; user-select: text; }
+.ddl-tab .ddl-block { min-height: 100%; box-sizing: border-box; }
+.ddl-error { color: var(--red); font-size: var(--fs-sm); overflow-wrap: anywhere; }
