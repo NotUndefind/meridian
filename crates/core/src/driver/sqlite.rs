@@ -1,3 +1,5 @@
+mod export;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,9 +12,9 @@ use rusqlite::{Batch, Connection, ErrorCode, InterruptHandle, OpenFlags, Stateme
 use super::{row_gone_error, Driver};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, ColumnInfo, ColumnKind, ConstraintInfo, ConstraintKind, DbObject, Filter,
-    ForeignKeyInfo, IndexInfo, ObjectKind, Page, PageQuery, QueryChannel, QueryResult, RowCount,
-    SchemaObjects, TableRef, TableStructure, Value,
+    Change, Column, ColumnInfo, ColumnKind, ConstraintInfo, ConstraintKind, DbObject, ExportBatch,
+    ExportSource, Filter, ForeignKeyInfo, IndexInfo, ObjectKind, Page, PageQuery, QueryChannel,
+    QueryResult, RowCount, SchemaObjects, TableRef, TableStructure, Value,
 };
 use crate::sql::{build_change, count_rows, select_page, Dialect, Sqlite};
 
@@ -600,21 +602,7 @@ impl Driver for SqliteDriver {
         let params = built.params;
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&built.sql).map_err(query_err)?;
-            let columns: Vec<Column> = stmt
-                .columns()
-                .iter()
-                .map(|c| {
-                    let type_name = c.decl_type().unwrap_or("").to_string();
-                    let lower = type_name.to_lowercase();
-                    Column {
-                        name: c.name().to_string(),
-                        editable: !lower.contains("blob"),
-                        kind: sqlite_kind(&lower),
-                        enum_values: vec![],
-                        type_name,
-                    }
-                })
-                .collect();
+            let columns = table_columns(&stmt);
             let types: Vec<String> = columns.iter().map(|c| c.type_name.to_lowercase()).collect();
             let mut rows = Vec::new();
             let mut cursor = stmt
@@ -721,20 +709,7 @@ impl Driver for SqliteDriver {
         let sql = sql.to_string();
         run_blocking(&channel.conn, move |conn| {
             let mut stmt = prepare_single(conn, &sql)?;
-            let columns: Vec<Column> = stmt
-                .columns()
-                .iter()
-                .map(|c| {
-                    let type_name = c.decl_type().unwrap_or("").to_string();
-                    Column {
-                        name: c.name().to_string(),
-                        editable: false,
-                        kind: sqlite_kind(&type_name.to_lowercase()),
-                        enum_values: vec![],
-                        type_name,
-                    }
-                })
-                .collect();
+            let columns = result_columns(&stmt);
             let started = Instant::now();
             if columns.is_empty() {
                 // `total_changes` plutôt que `changes()` : ce dernier garde la
@@ -798,6 +773,52 @@ impl Driver for SqliteDriver {
             channel.interrupt.interrupt();
         }
     }
+
+    async fn export(
+        &self,
+        ch: &QueryChannel,
+        src: &ExportSource,
+        tx: tokio::sync::mpsc::Sender<ExportBatch>,
+    ) -> Result<u64> {
+        let channel = self.channel(&ch.id).await?;
+        let src = src.clone();
+        run_blocking(&channel.conn, move |conn| export::stream(conn, &src, &tx)).await
+    }
+}
+
+/// Colonnes d'une lecture de table (`page`, export) : un BLOB n'est pas modifiable.
+fn table_columns(stmt: &Statement<'_>) -> Vec<Column> {
+    stmt.columns()
+        .iter()
+        .map(|c| {
+            let type_name = c.decl_type().unwrap_or("").to_string();
+            let lower = type_name.to_lowercase();
+            Column {
+                name: c.name().to_string(),
+                editable: !lower.contains("blob"),
+                kind: sqlite_kind(&lower),
+                enum_values: vec![],
+                type_name,
+            }
+        })
+        .collect()
+}
+
+/// Colonnes du résultat d'une instruction libre : jamais modifiables.
+fn result_columns(stmt: &Statement<'_>) -> Vec<Column> {
+    stmt.columns()
+        .iter()
+        .map(|c| {
+            let type_name = c.decl_type().unwrap_or("").to_string();
+            Column {
+                name: c.name().to_string(),
+                editable: false,
+                kind: sqlite_kind(&type_name.to_lowercase()),
+                enum_values: vec![],
+                type_name,
+            }
+        })
+        .collect()
 }
 
 /// Prépare la seule instruction de `sql`. `prepare` ne compile que la première
@@ -834,8 +855,19 @@ fn run_err(e: rusqlite::Error) -> CoreError {
     }
 }
 
-/// `declared` est le type déclaré de la colonne, en minuscules.
+/// `declared` est le type déclaré de la colonne, en minuscules. Un BLOB n'est
+/// qu'aperçu (`PREVIEW_BYTES` premiers octets).
 fn convert(v: ValueRef<'_>, declared: &str) -> Value {
+    convert_blob_limited(v, declared, PREVIEW_BYTES)
+}
+
+/// Comme [`convert`], mais un BLOB porte son hexadécimal complet (export).
+fn convert_full(v: ValueRef<'_>, declared: &str) -> Value {
+    convert_blob_limited(v, declared, usize::MAX)
+}
+
+/// Un BLOB garde au plus `max_bytes` octets dans `preview_hex`.
+fn convert_blob_limited(v: ValueRef<'_>, declared: &str, max_bytes: usize) -> Value {
     match v {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) if declared == "bool" || declared == "boolean" => Value::Bool(i != 0),
@@ -850,13 +882,19 @@ fn convert(v: ValueRef<'_>, declared: &str) -> Value {
         },
         ValueRef::Blob(bytes) => Value::Bytes {
             len: bytes.len(),
-            preview_hex: bytes
-                .iter()
-                .take(PREVIEW_BYTES)
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            preview_hex: hex_lower(&bytes[..bytes.len().min(max_bytes)]),
         },
     }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
 }
 
 /// Famille d'une colonne selon son type déclaré (règles d'affinité SQLite,

@@ -224,6 +224,32 @@ pub struct Filter {
     pub to: String,
 }
 
+/// Ce qu'exporte `Driver::export`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExportSource {
+    /// Table ou vue entière, avec tri et filtres (pas de pagination).
+    Table {
+        table: TableRef,
+        #[serde(default)]
+        sort: Vec<Sort>,
+        #[serde(default)]
+        filters: Vec<Filter>,
+    },
+    /// Une instruction SQL qui renvoie des lignes, relancée sans limite.
+    Query {
+        database: Option<String>,
+        sql: String,
+    },
+}
+
+/// Message envoyé par `Driver::export` : `Columns` d'abord, puis des lots de lignes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExportBatch {
+    Columns(Vec<Column>),
+    Rows(Vec<Vec<Value>>),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageQuery {
     pub table: TableRef,

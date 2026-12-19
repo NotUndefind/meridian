@@ -1,9 +1,9 @@
 use meridian_core::driver::sqlite::SqliteDriver;
-use meridian_core::driver::Driver;
+use meridian_core::driver::{Driver, EXPORT_BATCH_ROWS, EXPORT_CHANNEL_CAPACITY};
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, DbObject, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
-    QueryChannel, RowCount, TableRef, Value,
+    Assign, Change, ColumnKind, DbObject, ExportBatch, ExportSource, Filter, FilterOp, KeyPart,
+    ObjectKind, PageQuery, QueryChannel, RowCount, Sort, TableRef, Value,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -756,4 +756,187 @@ async fn sqlite_function_ddl_is_error() {
         err,
         CoreError::Unsupported("SQLite n'a pas de fonctions stockées.".into())
     );
+}
+
+// --- Export ---
+
+/// Table `ex` de 1 203 lignes ; la ligne 1 porte un BLOB de 64 Ko.
+fn export_fixture() -> (TempDir, SqliteDriver) {
+    fixture(
+        "CREATE TABLE ex(id INTEGER PRIMARY KEY, t TEXT, b BLOB, f REAL, d TEXT);
+         WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1203)
+         INSERT INTO ex SELECT i,
+                CASE WHEN i % 7 = 0 THEN NULL WHEN i % 11 = 0 THEN '' ELSE 'ligne ' || i END,
+                CASE WHEN i = 1 THEN randomblob(65536) WHEN i % 3 = 0 THEN x'00ff' ELSE NULL END,
+                i * 0.5,
+                '2026-01-' || printf('%02d', 1 + i % 28)
+         FROM c;",
+    )
+}
+
+fn table_source(sort: Vec<Sort>, filters: Vec<Filter>) -> ExportSource {
+    ExportSource::Table {
+        table: table("ex"),
+        sort,
+        filters,
+    }
+}
+
+fn by_id(descending: bool) -> Vec<Sort> {
+    vec![Sort {
+        column: "id".into(),
+        descending,
+    }]
+}
+
+/// Lance l'export et rassemble tous les messages reçus.
+async fn collect_export(
+    drv: &SqliteDriver,
+    src: &ExportSource,
+) -> (Result<u64, CoreError>, Vec<ExportBatch>) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(EXPORT_CHANNEL_CAPACITY);
+    let reader = async {
+        let mut got = Vec::new();
+        while let Some(b) = rx.recv().await {
+            got.push(b);
+        }
+        got
+    };
+    let channel = ch("ex");
+    let (res, got) = tokio::join!(drv.export(&channel, src, tx), reader);
+    (res, got)
+}
+
+fn export_rows(batches: &[ExportBatch]) -> Vec<Vec<Value>> {
+    batches
+        .iter()
+        .flat_map(|b| match b {
+            ExportBatch::Rows(r) => r.clone(),
+            ExportBatch::Columns(_) => vec![],
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn sqlite_export_table_sends_columns_then_batches() {
+    let (_dir, drv) = export_fixture();
+    let (res, got) = collect_export(&drv, &table_source(by_id(false), vec![])).await;
+    assert_eq!(res.unwrap(), 1203);
+    let ExportBatch::Columns(cols) = &got[0] else {
+        panic!("le premier message doit être Columns");
+    };
+    let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "t", "b", "f", "d"]);
+    assert!(got[1..].iter().all(|b| match b {
+        ExportBatch::Rows(r) => !r.is_empty() && r.len() <= EXPORT_BATCH_ROWS,
+        ExportBatch::Columns(_) => false,
+    }));
+    let rows = export_rows(&got);
+    assert_eq!(rows.len(), 1203);
+    let ids: Vec<Value> = rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(ids, (1..=1203).map(Value::Int).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn sqlite_export_table_respects_filters_and_sort() {
+    let (_dir, drv) = export_fixture();
+    let src = table_source(by_id(true), vec![flt("id", FilterOp::Le, "10")]);
+    let (res, got) = collect_export(&drv, &src).await;
+    assert_eq!(res.unwrap(), 10);
+    let ids: Vec<Value> = export_rows(&got).iter().map(|r| r[0].clone()).collect();
+    assert_eq!(ids, (1..=10).rev().map(Value::Int).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn sqlite_export_bytes_are_complete() {
+    let (_dir, drv) = export_fixture();
+    let src = table_source(by_id(false), vec![flt("id", FilterOp::Le, "3")]);
+    let (res, got) = collect_export(&drv, &src).await;
+    res.unwrap();
+    let rows = export_rows(&got);
+    match &rows[0][2] {
+        Value::Bytes { len, preview_hex } => {
+            assert_eq!(*len, 65536);
+            assert_eq!(preview_hex.len(), 131072);
+            assert!(preview_hex
+                .chars()
+                .all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        }
+        other => panic!("BLOB attendu, reçu {other:?}"),
+    }
+    assert_eq!(
+        rows[2][2],
+        Value::Bytes {
+            len: 2,
+            preview_hex: "00ff".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn sqlite_export_values_match_page() {
+    let (_dir, drv) = export_fixture();
+    let mut query = q("ex", 0, 300);
+    query.sort = by_id(false);
+    let page = drv.page(&query).await.unwrap();
+    let (res, got) = collect_export(&drv, &table_source(by_id(false), vec![])).await;
+    res.unwrap();
+    let ExportBatch::Columns(cols) = &got[0] else {
+        panic!("Columns attendu");
+    };
+    assert_eq!(cols, &page.columns);
+    let rows = export_rows(&got);
+    for (exported, shown) in rows.iter().zip(&page.rows) {
+        for (e, s) in exported.iter().zip(shown) {
+            if !matches!(s, Value::Bytes { .. }) {
+                assert_eq!(e, s);
+            }
+        }
+    }
+    assert_eq!(page.rows.len(), 300);
+}
+
+#[tokio::test]
+async fn sqlite_export_query_source() {
+    let (_dir, drv) = export_fixture();
+    let src = ExportSource::Query {
+        database: None,
+        sql: "SELECT id, t FROM ex WHERE id < 4".into(),
+    };
+    let (res, got) = collect_export(&drv, &src).await;
+    assert_eq!(res.unwrap(), 3);
+    let ExportBatch::Columns(cols) = &got[0] else {
+        panic!("Columns attendu");
+    };
+    assert_eq!(cols.len(), 2);
+    assert_eq!(export_rows(&got).len(), 3);
+}
+
+#[tokio::test]
+async fn sqlite_export_query_without_rows_is_error() {
+    let (_dir, drv) = export_fixture();
+    let src = ExportSource::Query {
+        database: None,
+        sql: "UPDATE ex SET t = t".into(),
+    };
+    let (res, got) = collect_export(&drv, &src).await;
+    assert_eq!(
+        res.unwrap_err(),
+        CoreError::Query("Cette instruction ne renvoie pas de lignes : rien à exporter.".into())
+    );
+    assert!(got.is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_export_receiver_dropped_is_cancelled() {
+    let (_dir, drv) = export_fixture();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(EXPORT_CHANNEL_CAPACITY);
+    let reader = async move {
+        let first = rx.recv().await;
+        assert!(matches!(first, Some(ExportBatch::Columns(_))));
+        drop(rx);
+    };
+    let (src, channel) = (table_source(by_id(false), vec![]), ch("ex"));
+    let (res, ()) = tokio::join!(drv.export(&channel, &src, tx), reader);
+    assert_eq!(res.unwrap_err(), CoreError::Cancelled);
 }

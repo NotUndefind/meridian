@@ -19,6 +19,8 @@ pub trait Dialect: Send + Sync {
     fn byte_length(&self, expr: &str) -> String;
     /// `n` premiers octets d'une valeur binaire, en hexadécimal minuscule.
     fn hex_prefix(&self, expr: &str, n: u32) -> String;
+    /// Valeur binaire entière, en hexadécimal minuscule.
+    fn hex_full(&self, expr: &str) -> String;
     /// Insertion d'une ligne n'utilisant que les valeurs par défaut.
     fn insert_default_values(&self, table: &str) -> String {
         format!("INSERT INTO {table} DEFAULT VALUES")
@@ -47,6 +49,9 @@ impl Dialect for Sqlite {
     fn hex_prefix(&self, expr: &str, n: u32) -> String {
         format!("lower(hex(substr(CAST({expr} AS BLOB), 1, {n})))")
     }
+    fn hex_full(&self, expr: &str) -> String {
+        format!("lower(hex({expr}))")
+    }
 }
 
 impl Dialect for Postgres {
@@ -68,6 +73,9 @@ impl Dialect for Postgres {
     fn hex_prefix(&self, expr: &str, n: u32) -> String {
         format!("encode(substring({expr} from 1 for {n}), 'hex')")
     }
+    fn hex_full(&self, expr: &str) -> String {
+        format!("encode({expr}, 'hex')")
+    }
 }
 
 impl Dialect for MySql {
@@ -85,6 +93,9 @@ impl Dialect for MySql {
     }
     fn hex_prefix(&self, expr: &str, n: u32) -> String {
         format!("LOWER(HEX(LEFT({expr}, {n})))")
+    }
+    fn hex_full(&self, expr: &str) -> String {
+        format!("LOWER(HEX({expr}))")
     }
     fn insert_default_values(&self, table: &str) -> String {
         format!("INSERT INTO {table} () VALUES ()")

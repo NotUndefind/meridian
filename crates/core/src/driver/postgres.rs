@@ -18,9 +18,9 @@ mod ddl;
 use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, ColumnInfo, ColumnKind, ConstraintInfo, ConstraintKind, DbObject, Filter,
-    ForeignKeyInfo, IndexInfo, ObjectKind, Page, PageQuery, QueryChannel, QueryResult, RowCount,
-    SchemaObjects, TableRef, TableStructure, Value,
+    Change, Column, ColumnInfo, ColumnKind, ConstraintInfo, ConstraintKind, DbObject, ExportBatch,
+    ExportSource, Filter, ForeignKeyInfo, IndexInfo, ObjectKind, Page, PageQuery, QueryChannel,
+    QueryResult, RowCount, SchemaObjects, TableRef, TableStructure, Value,
 };
 use crate::sql::{
     build_change, count_rows, qualified_table, select_page_projected, Built, Dialect, Postgres,
@@ -933,6 +933,15 @@ impl Driver for PostgresDriver {
                 let _ = self.cancel_running(&c).await;
             }
         }
+    }
+
+    async fn export(
+        &self,
+        _ch: &QueryChannel,
+        _src: &ExportSource,
+        _tx: tokio::sync::mpsc::Sender<ExportBatch>,
+    ) -> Result<u64> {
+        Err(CoreError::Unsupported("Export non disponible.".into()))
     }
 
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {

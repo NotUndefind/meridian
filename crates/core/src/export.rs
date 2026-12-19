@@ -1,11 +1,112 @@
-//! Écriture CSV / JSON en flux. Module pur : aucune E/S hors du `Write` fourni.
+//! Export CSV / JSON en flux : [`ExportWriter`] (pur, n'écrit que dans le `Write` fourni)
+//! et [`run_export`], qui relie `Driver::export` à un fichier.
 
 use std::collections::HashSet;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::{self, Receiver};
 
-use crate::model::{Column, Value};
+use crate::driver::{Driver, EXPORT_CHANNEL_CAPACITY};
+use crate::error::{CoreError, Result};
+use crate::model::{Column, ExportBatch, ExportSource, QueryChannel, Value};
+
+/// `progress` est appelé toutes les `PROGRESS_EVERY` lignes écrites.
+const PROGRESS_EVERY: u64 = 10_000;
+
+/// Exporte `src` vers `path` : écrit `<path>.part`, renomme à la fin. Ferme toujours le canal.
+/// Erreur, annulation ou fermeture de session → `.part` supprimé, `path` d'origine intact.
+/// `progress(n)` est appelé toutes les 10 000 lignes et une fois à la fin avec le total.
+pub async fn run_export(
+    driver: Arc<dyn Driver>,
+    ch: QueryChannel,
+    src: ExportSource,
+    opts: ExportOptions,
+    path: PathBuf,
+    progress: impl Fn(u64) + Send + 'static,
+) -> Result<u64> {
+    let part = part_path(&path);
+    let (tx, rx) = mpsc::channel(EXPORT_CHANNEL_CAPACITY);
+    let writer = tokio::task::spawn_blocking({
+        let part = part.clone();
+        move || {
+            let written = write_part(rx, &part, opts, &progress);
+            (written, progress)
+        }
+    });
+    let read = driver.export(&ch, &src, tx).await;
+    let written = writer.await;
+    driver.close_channel(&ch.id).await;
+
+    let io_err = |e: &dyn std::fmt::Display| {
+        CoreError::Io(format!("Impossible d'écrire {} : {e}", path.display()))
+    };
+    // Une erreur d'écriture prime : le driver n'a vu qu'un récepteur abandonné.
+    let outcome = match (read, written) {
+        (_, Err(join)) => Err(io_err(&join)),
+        (_, Ok((Err(e), _))) => Err(io_err(&e)),
+        (Err(e), _) => Err(e),
+        (Ok(total), Ok((Ok(()), progress))) => std::fs::rename(&part, &path)
+            .map(|()| {
+                progress(total);
+                total
+            })
+            .map_err(|e| io_err(&e)),
+    };
+    if outcome.is_err() {
+        remove_part(&part);
+    }
+    outcome
+}
+
+/// `<path>.part`, dans le même dossier pour que le renommage final soit atomique.
+fn part_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    path.with_file_name(name)
+}
+
+fn remove_part(part: &Path) {
+    // Absent (dossier non inscriptible, rien reçu) : rien à faire.
+    let _ = std::fs::remove_file(part);
+}
+
+/// Écrit les lots reçus dans `part` jusqu'à la fermeture du canal. En cas d'erreur,
+/// `rx` est abandonné : le driver s'arrête sur `Cancelled`.
+fn write_part(
+    mut rx: Receiver<ExportBatch>,
+    part: &Path,
+    opts: ExportOptions,
+    progress: &dyn Fn(u64),
+) -> io::Result<()> {
+    let file = BufWriter::new(File::create(part)?);
+    // Canal fermé avant `Columns` : le driver a échoué, son erreur sera rendue.
+    let Some(ExportBatch::Columns(columns)) = rx.blocking_recv() else {
+        return Ok(());
+    };
+    let mut writer = ExportWriter::new(file, opts, &columns)?;
+    let mut rows = 0u64;
+    while let Some(batch) = rx.blocking_recv() {
+        let ExportBatch::Rows(batch) = batch else {
+            continue;
+        };
+        for row in &batch {
+            writer.write_row(row)?;
+            rows += 1;
+            if rows.is_multiple_of(PROGRESS_EVERY) {
+                progress(rows);
+            }
+        }
+    }
+    writer
+        .finish()?
+        .into_inner()
+        .map_err(|e| e.into_error())?
+        .sync_all()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

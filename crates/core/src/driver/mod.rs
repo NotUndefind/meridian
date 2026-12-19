@@ -13,10 +13,15 @@ use async_trait::async_trait;
 
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount, SchemaObjects, TableRef,
-    TableStructure,
+    Change, ExportBatch, ExportSource, Filter, Page, PageQuery, QueryChannel, QueryResult,
+    RowCount, SchemaObjects, TableRef, TableStructure,
 };
 use crate::sql::Dialect;
+
+/// Lignes au plus par message `ExportBatch::Rows`.
+pub const EXPORT_BATCH_ROWS: usize = 500;
+/// Lots au plus en attente entre `Driver::export` et l'écriture du fichier.
+pub const EXPORT_CHANNEL_CAPACITY: usize = 8;
 
 /// Accès à un moteur de base de données, indépendant du moteur.
 #[async_trait]
@@ -45,6 +50,15 @@ pub trait Driver: Send + Sync {
     /// Ferme tous les canaux (fermeture de session) : chaque instruction en cours
     /// est interrompue, comme avec `close_channel`.
     async fn close_all_channels(&self);
+    /// Lit la source en flux sur le canal `ch` (ouvert au besoin) et envoie d'abord `Columns`, puis des
+    /// `Rows` d'au plus `EXPORT_BATCH_ROWS` lignes. `Bytes` porte l'hex **complet** dans `preview_hex`.
+    /// Si `tx` est fermé → `Err(CoreError::Cancelled)`. Renvoie le nombre de lignes envoyées.
+    async fn export(
+        &self,
+        ch: &QueryChannel,
+        src: &ExportSource,
+        tx: tokio::sync::mpsc::Sender<ExportBatch>,
+    ) -> Result<u64>;
 }
 
 /// Message commun quand une ligne visée n'est pas trouvée.

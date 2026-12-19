@@ -1,5 +1,5 @@
 use crate::error::{CoreError, Result};
-use crate::model::{Assign, Change, Filter, FilterOp, KeyPart, PageQuery, TableRef, Value};
+use crate::model::{Assign, Change, Filter, FilterOp, KeyPart, PageQuery, Sort, TableRef, Value};
 use crate::sql::dialect::Dialect;
 
 /// Requête SQL et ses paramètres liés.
@@ -111,7 +111,13 @@ pub fn qualified_table(d: &dyn Dialect, t: &TableRef) -> String {
 /// Demande `limit + 1` lignes pour détecter s'il existe une page suivante.
 pub fn select_page(d: &dyn Dialect, q: &PageQuery) -> Built {
     let sql = format!("SELECT * FROM {}", qualified_table(d, &q.table));
-    finish_page(d, q, sql, None)
+    finish(d, &q.sort, &q.filters, sql, None, Some((q.limit, q.offset)))
+}
+
+/// Comme [`select_page`], sans pagination : toutes les lignes, filtrées et triées.
+pub fn select_all(d: &dyn Dialect, table: &TableRef, sort: &[Sort], filters: &[Filter]) -> Built {
+    let sql = format!("SELECT * FROM {}", qualified_table(d, table));
+    finish(d, sort, filters, sql, None, None)
 }
 
 /// Lecture d'une colonne dans [`select_page_projected`].
@@ -123,6 +129,8 @@ pub enum Projection {
     Text,
     /// Taille (`_m{i}_len`) et 32 premiers octets en hexadécimal (`_m{i}`).
     BytesPreview,
+    /// Taille (`_m{i}_len`) et valeur entière en hexadécimal (`_m{i}`).
+    BytesFull,
 }
 
 const PREVIEW_BYTES: u32 = 32;
@@ -136,39 +144,81 @@ pub fn select_page_projected(
     columns: &[(String, Projection)],
 ) -> Built {
     let alias = d.quote_ident(TABLE_ALIAS);
+    let sql = projected_select(d, &q.table, columns, &alias);
+    finish(
+        d,
+        &q.sort,
+        &q.filters,
+        sql,
+        Some(&alias),
+        Some((q.limit, q.offset)),
+    )
+}
+
+/// [`select_page_projected`] sans `LIMIT` ni `OFFSET` (export).
+pub fn select_all_projected(
+    d: &dyn Dialect,
+    table: &TableRef,
+    sort: &[Sort],
+    filters: &[Filter],
+    columns: &[(String, Projection)],
+) -> Built {
+    let alias = d.quote_ident(TABLE_ALIAS);
+    let sql = projected_select(d, table, columns, &alias);
+    finish(d, sort, filters, sql, Some(&alias), None)
+}
+
+/// `SELECT <colonnes projetées> FROM <table> AS <alias>`.
+fn projected_select(
+    d: &dyn Dialect,
+    table: &TableRef,
+    columns: &[(String, Projection)],
+    alias: &str,
+) -> String {
     let list: Vec<String> = columns
         .iter()
         .enumerate()
         .map(|(i, (name, projection))| {
             let col = format!("{alias}.{}", d.quote_ident(name));
             let out = d.quote_ident(&format!("_m{i}"));
+            let len = d.quote_ident(&format!("_m{i}_len"));
             match projection {
                 Projection::Plain => format!("{col} AS {out}"),
                 Projection::Text => format!("{} AS {out}", d.text_cast(&col)),
                 Projection::BytesPreview => format!(
-                    "{} AS {}, {} AS {out}",
+                    "{} AS {len}, {} AS {out}",
                     d.byte_length(&col),
-                    d.quote_ident(&format!("_m{i}_len")),
                     d.hex_prefix(&col, PREVIEW_BYTES)
+                ),
+                Projection::BytesFull => format!(
+                    "{} AS {len}, {} AS {out}",
+                    d.byte_length(&col),
+                    d.hex_full(&col)
                 ),
             }
         })
         .collect();
-    let sql = format!(
+    format!(
         "SELECT {} FROM {} AS {alias}",
         list.join(", "),
-        qualified_table(d, &q.table)
-    );
-    finish_page(d, q, sql, Some(&alias))
+        qualified_table(d, table)
+    )
 }
 
-/// Ajoute le filtre, le tri (colonnes préfixées par `qualifier` s'il est donné) et la pagination.
-fn finish_page(d: &dyn Dialect, q: &PageQuery, mut sql: String, qualifier: Option<&str>) -> Built {
+/// Ajoute le filtre, le tri (colonnes préfixées par `qualifier` s'il est donné) et,
+/// si `page` = `(limit, offset)` est donné, la pagination.
+fn finish(
+    d: &dyn Dialect,
+    sort: &[Sort],
+    filters: &[Filter],
+    mut sql: String,
+    qualifier: Option<&str>,
+    page: Option<(u32, u64)>,
+) -> Built {
     let mut params = Vec::new();
-    sql.push_str(&where_clause(d, &q.filters, qualifier, &mut params));
-    if !q.sort.is_empty() {
-        let order: Vec<String> = q
-            .sort
+    sql.push_str(&where_clause(d, filters, qualifier, &mut params));
+    if !sort.is_empty() {
+        let order: Vec<String> = sort
             .iter()
             .map(|s| {
                 let col = d.quote_ident(&s.column);
@@ -182,11 +232,9 @@ fn finish_page(d: &dyn Dialect, q: &PageQuery, mut sql: String, qualifier: Optio
         sql.push_str(" ORDER BY ");
         sql.push_str(&order.join(", "));
     }
-    sql.push_str(&format!(
-        " LIMIT {} OFFSET {}",
-        u64::from(q.limit) + 1,
-        q.offset
-    ));
+    if let Some((limit, offset)) = page {
+        sql.push_str(&format!(" LIMIT {} OFFSET {offset}", u64::from(limit) + 1));
+    }
     Built { sql, params }
 }
 
@@ -737,5 +785,59 @@ mod tests {
             serde_json::from_value(json!({"column":"x","op":"between","value":"1","to":"5"}))
                 .unwrap();
         assert_eq!(f, between("x", "1", "5"));
+    }
+
+    #[test]
+    fn select_all_projected_has_no_limit_and_keeps_filters_and_sort() {
+        let t = TableRef {
+            database: None,
+            schema: Some("public".into()),
+            name: "t".into(),
+        };
+        let sort = [Sort {
+            column: "id".into(),
+            descending: true,
+        }];
+        let b = select_all_projected(
+            &Postgres,
+            &t,
+            &sort,
+            &[f("id", FilterOp::Gt, "5")],
+            &[
+                ("id".into(), Projection::Plain),
+                ("b".into(), Projection::BytesFull),
+            ],
+        );
+        assert_eq!(
+            b.sql,
+            r#"SELECT "_t"."id" AS "_m0", octet_length("_t"."b") AS "_m1_len", encode("_t"."b", 'hex') AS "_m1" FROM "public"."t" AS "_t" WHERE "_t"."id" > $1 ORDER BY "_t"."id" DESC"#
+        );
+        assert_eq!(b.params, vec![Some("5".into())]);
+    }
+
+    #[test]
+    fn select_all_reads_every_column_without_limit() {
+        let t = TableRef {
+            database: None,
+            schema: Some("main".into()),
+            name: "t".into(),
+        };
+        let sort = [Sort {
+            column: "id".into(),
+            descending: false,
+        }];
+        let b = select_all(&Sqlite, &t, &sort, &[f("id", FilterOp::Le, "10")]);
+        assert_eq!(
+            b.sql,
+            r#"SELECT * FROM "main"."t" WHERE "id" <= ? ORDER BY "id" ASC"#
+        );
+        assert_eq!(b.params, vec![Some("10".into())]);
+    }
+
+    #[test]
+    fn hex_full_per_dialect() {
+        assert_eq!(Postgres.hex_full("\"b\""), "encode(\"b\", 'hex')");
+        assert_eq!(MySql.hex_full("`b`"), "LOWER(HEX(`b`))");
+        assert_eq!(Sqlite.hex_full("\"b\""), "lower(hex(\"b\"))");
     }
 }
