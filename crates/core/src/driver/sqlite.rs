@@ -253,6 +253,11 @@ fn read_structure(conn: &Connection, t: &TableRef) -> Result<TableStructure> {
                 [&name],
                 |r| r.get(0),
             )
+            .or_else(|e| match e {
+                // Index implicite (clé primaire WITHOUT ROWID) : absent de sqlite_schema.
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
             .map_err(query_err)?;
         let mut names: Vec<String> = cols.drain(..).map(|c| c.unwrap_or_default()).collect();
         if names.iter().any(String::is_empty) {
@@ -377,18 +382,60 @@ fn read_structure(conn: &Connection, t: &TableRef) -> Result<TableStructure> {
     })
 }
 
-/// Index du `)` qui ferme la parenthèse ouverte à `open` ; ignore les chaînes.
+/// Caractères de code de `s` avec leur position : ignore chaînes, identifiants
+/// entre guillemets ou crochets, et commentaires (`--`, `/* */`).
+fn code_chars(s: &str) -> Vec<(usize, char)> {
+    let mut out = Vec::new();
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        match c {
+            '\'' | '"' | '`' | '[' => {
+                let end = if c == '[' { ']' } else { c };
+                for (_, d) in it.by_ref() {
+                    if d == end {
+                        break;
+                    }
+                }
+            }
+            '-' if matches!(it.peek(), Some((_, '-'))) => {
+                for (_, d) in it.by_ref() {
+                    if d == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if matches!(it.peek(), Some((_, '*'))) => {
+                it.next();
+                let mut prev = ' ';
+                for (_, d) in it.by_ref() {
+                    if prev == '*' && d == '/' {
+                        break;
+                    }
+                    prev = d;
+                }
+            }
+            _ => out.push((i, c)),
+        }
+    }
+    out
+}
+
+/// Position de la première parenthèse ouvrante de code.
+fn find_open_paren(s: &str) -> Option<usize> {
+    code_chars(s)
+        .into_iter()
+        .find(|(_, c)| *c == '(')
+        .map(|(i, _)| i)
+}
+
+/// Index du `)` qui ferme la parenthèse ouverte à `open`.
 fn matching_paren(s: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    for (i, c) in s[open..].char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"' | '`') => quote = Some(c),
-            (None, '(') => depth += 1,
-            (None, ')') => {
-                depth -= 1;
+    for (i, c) in code_chars(&s[open..]) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some(open + i);
                 }
@@ -403,15 +450,11 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
 fn split_top_level(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let (mut depth, mut start) = (0i32, 0usize);
-    let mut quote: Option<char> = None;
-    for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"' | '`') => quote = Some(c),
-            (None, '(') => depth += 1,
-            (None, ')') => depth -= 1,
-            (None, ',') if depth == 0 => {
+    for (i, c) in code_chars(s) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
                 parts.push(s[start..i].trim());
                 start = i + 1;
             }
@@ -422,11 +465,28 @@ fn split_top_level(s: &str) -> Vec<&str> {
     parts
 }
 
+/// Retire les espaces et commentaires en tête de `s`.
+fn skip_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with("--") {
+            s = s.find('\n').map_or("", |i| &s[i + 1..]);
+        } else if s.starts_with("/*") {
+            s = s.find("*/").map_or("", |i| &s[i + 2..]);
+        } else {
+            return s;
+        }
+    }
+}
+
 /// Définitions de colonnes (et contraintes de table) d'un `CREATE TABLE`.
 fn column_defs(create_sql: &str) -> Vec<&str> {
-    match create_sql.find('(') {
+    match find_open_paren(create_sql) {
         Some(open) => match matching_paren(create_sql, open) {
-            Some(close) => split_top_level(&create_sql[open + 1..close]),
+            Some(close) => split_top_level(&create_sql[open + 1..close])
+                .into_iter()
+                .map(skip_comments)
+                .collect(),
             None => vec![],
         },
         None => vec![],
@@ -466,7 +526,7 @@ fn generated_expr(def: &str) -> Option<String> {
 
 /// Colonnes ou expressions d'un `CREATE INDEX`, d'après son texte.
 fn index_exprs(sql: &str) -> Option<Vec<String>> {
-    let open = sql.find('(')?;
+    let open = find_open_paren(sql)?;
     let close = matching_paren(sql, open)?;
     Some(
         split_top_level(&sql[open + 1..close])
@@ -478,9 +538,9 @@ fn index_exprs(sql: &str) -> Option<Vec<String>> {
 
 /// Texte après `WHERE` d'un index partiel.
 fn index_predicate(sql: &str) -> Option<String> {
-    let open = sql.find('(')?;
+    let open = find_open_paren(sql)?;
     let close = matching_paren(sql, open)?;
-    let rest = sql[close + 1..].trim();
+    let rest = skip_comments(&sql[close + 1..]);
     let head = rest.get(..5)?;
     head.eq_ignore_ascii_case("where")
         .then(|| rest[5..].trim().trim_end_matches(';').trim().to_string())

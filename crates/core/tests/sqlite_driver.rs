@@ -676,3 +676,64 @@ async fn sqlite_structure_unknown_table_is_not_found() {
         other => panic!("{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn sqlite_structure_without_rowid_table() {
+    let (_dir, drv) = fixture("CREATE TABLE w(a TEXT PRIMARY KEY, b INT) WITHOUT ROWID;");
+    let s = drv.structure(&table("w")).await.unwrap();
+    assert!(s.indexes.iter().any(|i| i.primary && i.columns == ["a"]));
+    assert!(s.columns[0].primary_key);
+    assert!(s.ddl.starts_with("CREATE TABLE w"));
+}
+
+#[tokio::test]
+async fn sqlite_structure_comments_and_bracket_identifiers() {
+    let (_dir, drv) = fixture(
+        "CREATE TABLE c ( -- don't break (
+            [we(ird] INTEGER, /* it's ) a comment */
+            x INTEGER,
+            total INTEGER GENERATED ALWAYS AS ([we(ird] + x) VIRTUAL
+        );
+        CREATE INDEX c_pred ON c(x) /* it's */ WHERE x > 0;",
+    );
+    let s = drv.structure(&table("c")).await.unwrap();
+    let names: Vec<&str> = s.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["we(ird", "x", "total"]);
+    assert!(s.columns[2]
+        .generated
+        .as_deref()
+        .unwrap()
+        .contains("[we(ird] + x"));
+    let idx = s.indexes.iter().find(|i| i.name == "c_pred").unwrap();
+    assert!(idx.predicate.as_deref().unwrap().contains("x > 0"));
+}
+
+#[tokio::test]
+async fn sqlite_structure_expression_index() {
+    let (_dir, drv) = fixture("CREATE TABLE t(x TEXT); CREATE INDEX t_lower ON t(lower(x));");
+    let s = drv.structure(&table("t")).await.unwrap();
+    let idx = s.indexes.iter().find(|i| i.name == "t_lower").unwrap();
+    assert_eq!(idx.columns, ["lower(x)"]);
+}
+
+#[tokio::test]
+async fn sqlite_structure_composite_and_implicit_foreign_keys() {
+    let (_dir, drv) = fixture(
+        "CREATE TABLE p2(a INTEGER, b INTEGER, PRIMARY KEY (a, b));
+         CREATE TABLE p1(id INTEGER PRIMARY KEY);
+         CREATE TABLE k(x INTEGER, y INTEGER, z INTEGER,
+           FOREIGN KEY (x, y) REFERENCES p2(a, b), FOREIGN KEY (z) REFERENCES p1);",
+    );
+    let s = drv.structure(&table("k")).await.unwrap();
+    assert_eq!(s.foreign_keys.len(), 2);
+    let comp = s
+        .foreign_keys
+        .iter()
+        .find(|f| f.columns.len() == 2)
+        .unwrap();
+    assert_eq!(comp.columns, ["x", "y"]);
+    assert_eq!(comp.ref_columns, ["a", "b"]);
+    let imp = s.foreign_keys.iter().find(|f| f.columns == ["z"]).unwrap();
+    assert_eq!(imp.ref_table.name, "p1");
+    assert_eq!(imp.ref_columns, ["id"]);
+}
