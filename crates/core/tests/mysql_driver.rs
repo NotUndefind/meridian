@@ -1039,3 +1039,44 @@ async fn mysql_structure_unknown_table_is_not_found() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_check_is_scoped_to_table() {
+    use meridian_core::model::ConstraintKind;
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        // MariaDB : un nom de contrainte est unique par table, pas par base.
+        // MySQL : unique par base, donc deux noms distincts.
+        let (n1, n2) = if server == "mariadb" {
+            ("pos", "pos")
+        } else {
+            ("pos1", "pos2")
+        };
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            &format!(
+                "DROP TABLE IF EXISTS s6_ck1; DROP TABLE IF EXISTS s6_ck2; \
+                 CREATE TABLE s6_ck1 (id INT, j JSON, CONSTRAINT {n1} CHECK (id > 0)); \
+                 CREATE TABLE s6_ck2 (id INT, j JSON, CONSTRAINT {n2} CHECK (id < 0))"
+            ),
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let st = d.structure(&s6("s6_ck1")).await.unwrap();
+        let checks: Vec<_> = st
+            .constraints
+            .iter()
+            .filter(|c| c.kind == ConstraintKind::Check)
+            .collect();
+        assert!(
+            checks.iter().all(|c| !c.definition.contains("< 0")),
+            "{server} {checks:?}"
+        );
+        let mut names: Vec<_> = checks.iter().map(|c| c.name.as_str()).collect();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(before, names.len(), "{server} doublons {checks:?}");
+        assert!(checks.iter().any(|c| c.name == n1), "{server} {checks:?}");
+    }
+}

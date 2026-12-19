@@ -108,15 +108,19 @@ fn strip_int_width(type_name: &str) -> String {
         base,
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint"
     );
+    // `tinyint(1)` reste l'idiome booléen ; `zerofill` donne un sens à la largeur.
+    if !is_int || type_name.starts_with("tinyint(1)") || type_name.contains("zerofill") {
+        return type_name.to_string();
+    }
     match type_name
         .strip_prefix(base)
         .and_then(|r| r.strip_prefix('('))
     {
-        Some(rest) if is_int => match rest.split_once(')') {
+        Some(rest) => match rest.split_once(')') {
             Some((w, tail)) if w.bytes().all(|b| b.is_ascii_digit()) => format!("{base}{tail}"),
             _ => type_name.to_string(),
         },
-        _ => type_name.to_string(),
+        None => type_name.to_string(),
     }
 }
 
@@ -170,16 +174,31 @@ fn key_constraints(indexes: &[IndexInfo]) -> Vec<ConstraintInfo> {
 }
 
 async fn checks(conn: &mut Conn, db: &str, table: &str) -> Result<Vec<ConstraintInfo>> {
-    // `CHECK_CONSTRAINTS` n'a pas de `TABLE_NAME` sous MySQL : on passe par `TABLE_CONSTRAINTS`.
+    // MariaDB : nom de contrainte unique par table seulement, `CHECK_CONSTRAINTS` a `TABLE_NAME`.
+    // MySQL : nom unique par base, et pas de `TABLE_NAME` dans `CHECK_CONSTRAINTS`.
+    let per_table: Option<i64> = conn
+        .query_first(
+            "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'information_schema' \
+             AND TABLE_NAME = 'CHECK_CONSTRAINTS' AND COLUMN_NAME = 'TABLE_NAME'",
+        )
+        .await
+        .map_err(query_err)?;
+    let scope = if per_table.is_some() {
+        " AND cc.TABLE_NAME = tc.TABLE_NAME"
+    } else {
+        ""
+    };
     let rows: Vec<(String, String)> = conn
         .exec(
-            "SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
-             FROM information_schema.TABLE_CONSTRAINTS tc \
-             JOIN information_schema.CHECK_CONSTRAINTS cc \
-               ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA \
-              AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
-             WHERE tc.CONSTRAINT_TYPE = 'CHECK' AND tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? \
-             ORDER BY cc.CONSTRAINT_NAME",
+            format!(
+                "SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
+                 FROM information_schema.TABLE_CONSTRAINTS tc \
+                 JOIN information_schema.CHECK_CONSTRAINTS cc \
+                   ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA \
+                  AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME{scope} \
+                 WHERE tc.CONSTRAINT_TYPE = 'CHECK' AND tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? \
+                 ORDER BY cc.CONSTRAINT_NAME"
+            ),
             (db, table),
         )
         .await
@@ -258,6 +277,13 @@ mod tests {
         assert_eq!(strip_int_width("bigint(20) unsigned"), "bigint unsigned");
         assert_eq!(strip_int_width("int(11)"), "int");
         assert_eq!(strip_int_width("int"), "int");
+        assert_eq!(strip_int_width("tinyint(1)"), "tinyint(1)");
+        assert_eq!(strip_int_width("tinyint(4)"), "tinyint");
+        assert_eq!(strip_int_width("bit(1)"), "bit(1)");
+        assert_eq!(
+            strip_int_width("int(10) unsigned zerofill"),
+            "int(10) unsigned zerofill"
+        );
         assert_eq!(strip_int_width("decimal(30,10)"), "decimal(30,10)");
         assert_eq!(strip_int_width("varchar(20)"), "varchar(20)");
         assert_eq!(strip_int_width("enum('ok','ko')"), "enum('ok','ko')");
