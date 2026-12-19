@@ -12,6 +12,9 @@ use meridian_core::model::{
 use meridian_core::store::{ConnectionConfig, SslMode};
 use serde_json::json;
 
+/// Les tests de structure recréent les mêmes tables `s6_*` : un seul à la fois.
+static S6: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 type Server = (&'static str, ConnectionConfig, Option<String>);
 
 fn servers() -> Vec<Server> {
@@ -57,8 +60,12 @@ async fn objects_lists_tables_then_views() {
         let list: Vec<_> = objs[0]
             .objects
             .iter()
-            // Les tables `edit_*` et `q_*` sont créées par les tests d'écriture.
-            .filter(|o| !o.name.starts_with("edit_") && !o.name.starts_with("q_"))
+            // Les tables `edit_*`, `q_*` et `s6_*` sont créées par les autres tests.
+            .filter(|o| {
+                !o.name.starts_with("edit_")
+                    && !o.name.starts_with("q_")
+                    && !o.name.starts_with("s6_")
+            })
             .map(|o| (o.name.as_str(), o.kind))
             .collect();
         assert_eq!(
@@ -854,6 +861,181 @@ async fn mysql_dropped_channel_connection_is_reopened() {
             first_cell(&d, &ch("q"), "SELECT 1").await,
             Value::Int(1),
             "{server}"
+        );
+    }
+}
+
+const S6_SETUP: &str = "DROP TABLE IF EXISTS s6_child; DROP TABLE IF EXISTS s6_parent; \
+    CREATE TABLE s6_parent (id INT AUTO_INCREMENT PRIMARY KEY, code VARCHAR(20) UNIQUE); \
+    CREATE TABLE s6_child (a INT, b INT, total INT AS (a + b) STORED, pid INT, \
+    note VARCHAR(20) NOT NULL DEFAULT 'x', PRIMARY KEY (a, b), CONSTRAINT s6_pos CHECK (a >= 0), \
+    CONSTRAINT s6_fk FOREIGN KEY (pid) REFERENCES s6_parent(id) ON DELETE CASCADE, \
+    KEY s6_note (note(10)))";
+
+fn s6(name: &str) -> TableRef {
+    edit_table(name)
+}
+
+async fn s6_structure(
+    server: &str,
+    cfg: &ConnectionConfig,
+    pw: &Option<String>,
+    name: &str,
+) -> meridian_core::model::TableStructure {
+    common::mysql_batch((cfg.clone(), pw.clone()), S6_SETUP).await;
+    driver(cfg, pw)
+        .await
+        .structure(&s6(name))
+        .await
+        .unwrap_or_else(|e| panic!("{server} : {e:?}"))
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_columns() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let tr = driver(&cfg, &pw).await.structure(&tricky()).await.unwrap();
+        let ty = |n: &str| {
+            tr.columns
+                .iter()
+                .find(|c| c.name == n)
+                .unwrap_or_else(|| panic!("{server} {n}"))
+                .type_name
+                .clone()
+        };
+        assert_eq!(ty("ubig"), "bigint unsigned", "{server}");
+        assert_eq!(ty("dec_"), "decimal(30,10)", "{server}");
+        assert_eq!(ty("e"), "enum('ok','ko')", "{server}");
+
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        let col = |n: &str| st.columns.iter().find(|c| c.name == n).unwrap();
+        let names: Vec<_> = st.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "total", "pid", "note"], "{server}");
+        assert!(col("a").primary_key && col("b").primary_key, "{server}");
+        assert!(!col("pid").primary_key && col("pid").nullable, "{server}");
+        assert!(!col("note").nullable, "{server}");
+        let def = col("note").default.clone().unwrap();
+        assert_eq!(def.trim_matches('\''), "x", "{server}");
+        let g = col("total").generated.clone().unwrap();
+        assert!(g.contains('a') && g.contains('b'), "{server} {g}");
+        assert_eq!(col("a").generated, None, "{server}");
+        let parent = s6_structure(server, &cfg, &pw, "s6_parent").await;
+        let id = parent.columns.iter().find(|c| c.name == "id").unwrap();
+        assert_eq!(id.generated.as_deref(), Some("auto_increment"), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_indexes() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        let idx = |n: &str| st.indexes.iter().find(|i| i.name == n).unwrap();
+        let pk = idx("PRIMARY");
+        assert!(pk.primary && pk.unique, "{server}");
+        assert_eq!(pk.columns, ["a", "b"], "{server}");
+        let note = idx("s6_note");
+        assert!(!note.primary && !note.unique, "{server}");
+        assert_eq!(note.columns, ["note"], "{server}");
+        let parent = s6_structure(server, &cfg, &pw, "s6_parent").await;
+        let code = parent.indexes.iter().find(|i| i.name == "code").unwrap();
+        assert!(code.unique && !code.primary, "{server}");
+        assert_eq!(code.columns, ["code"], "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_foreign_key() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        assert_eq!(st.foreign_keys.len(), 1, "{server}");
+        let fk = &st.foreign_keys[0];
+        assert_eq!(fk.name, "s6_fk", "{server}");
+        assert_eq!(fk.columns, ["pid"], "{server}");
+        assert_eq!(fk.ref_columns, ["id"], "{server}");
+        assert_eq!(fk.ref_table, s6("s6_parent"), "{server}");
+        assert_eq!(fk.on_delete, "CASCADE", "{server}");
+        assert!(
+            fk.on_update == "NO ACTION" || fk.on_update == "RESTRICT",
+            "{server} {}",
+            fk.on_update
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_check_and_constraints() {
+    use meridian_core::model::ConstraintKind;
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        let c = |n: &str| st.constraints.iter().find(|c| c.name == n);
+        let pos = c("s6_pos").unwrap_or_else(|| panic!("{server} {:?}", st.constraints));
+        assert_eq!(pos.kind, ConstraintKind::Check, "{server}");
+        assert!(
+            pos.definition.contains('a') && pos.definition.contains(">= 0"),
+            "{server} {}",
+            pos.definition
+        );
+        let pk = c("PRIMARY").unwrap();
+        assert_eq!(pk.kind, ConstraintKind::PrimaryKey, "{server}");
+        assert_eq!(pk.definition, "PRIMARY KEY (a, b)", "{server}");
+        let parent = s6_structure(server, &cfg, &pw, "s6_parent").await;
+        let u = parent
+            .constraints
+            .iter()
+            .find(|c| c.name == "code")
+            .unwrap();
+        assert_eq!(u.kind, ConstraintKind::Unique, "{server}");
+        assert_eq!(u.definition, "UNIQUE (code)", "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_ddl_is_show_create() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        assert!(st.ddl.starts_with("CREATE TABLE `s6_child`"), "{server}");
+        assert!(st.ddl.ends_with(';'), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_view() {
+    for (server, cfg, pw) in servers() {
+        let t = edit_table("v_tricky");
+        let st = driver(&cfg, &pw).await.structure(&t).await.unwrap();
+        assert!(!st.columns.is_empty(), "{server}");
+        assert!(
+            st.indexes.is_empty() && st.foreign_keys.is_empty(),
+            "{server}"
+        );
+        assert!(st.constraints.is_empty(), "{server}");
+        assert!(st.ddl.starts_with("CREATE"), "{server}");
+        assert!(st.ddl.contains("VIEW `v_tricky`"), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_unknown_table_is_not_found() {
+    for (server, cfg, pw) in servers() {
+        let err = driver(&cfg, &pw)
+            .await
+            .structure(&edit_table("s6_absent"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::NotFound(m) if m == "Table introuvable : s6_absent"),
+            "{server} : {err:?}"
         );
     }
 }

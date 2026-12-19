@@ -1,3 +1,4 @@
+mod structure;
 mod value;
 
 use std::collections::HashMap;
@@ -456,8 +457,9 @@ impl Driver for MySqlDriver {
         .map_err(query_err)
     }
 
-    async fn structure(&self, _t: &TableRef) -> Result<TableStructure> {
-        Err(CoreError::Unsupported("Structure non disponible.".into()))
+    async fn structure(&self, t: &TableRef) -> Result<TableStructure> {
+        let mut conn = self.conn().await?;
+        structure::read(&mut conn, t).await
     }
 
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {
