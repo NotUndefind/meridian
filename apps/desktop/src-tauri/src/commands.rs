@@ -5,6 +5,7 @@ use meridian_core::model::{
     Change, ExportSource, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount,
     SchemaObjects, TableRef, TableStructure,
 };
+use meridian_core::settings::Settings;
 use meridian_core::sql::StatementSpan;
 use meridian_core::store::{ConnectionConfig, Engine, Group};
 use meridian_core::url::ParsedUrl;
@@ -64,6 +65,16 @@ pub fn connection_url(state: State<AppState>, id: String, with_password: bool) -
 #[tauri::command]
 pub fn delete_connection(state: State<AppState>, id: String) -> Res<()> {
     state.delete_connection(&id)
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<AppState>) -> Settings {
+    state.get_settings()
+}
+
+#[tauri::command]
+pub fn save_settings(state: State<AppState>, settings: Settings) -> Res<Settings> {
+    state.save_settings(settings)
 }
 
 #[tauri::command]

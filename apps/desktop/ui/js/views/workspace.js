@@ -9,6 +9,7 @@ import { h, fill, toast, button } from '../ui.js';
 import { loadIcons } from '../icons.js';
 import { createTabs } from '../tabs-model.js';
 import { createGridModel } from '../grid-model.js';
+import { getSettings } from './settings-sheet.js';
 import { createSidebar } from './sidebar.js';
 import { createTabBar } from './tabs.js';
 import { createGrid } from './grid.js';
@@ -86,6 +87,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     const o = objects.get(tab.key);
     const table = { database: o.database, schema: o.schema, name: o.name };
     const model = createGridModel({
+      pageSize: getSettings().page_size,
       fetchPage: (offset, limit, sort, filters) => api.getPage(sessionId, { table, sort, filters, offset, limit }),
       fetchCount: (filters) => api.countRows(sessionId, table, filters),
       onError: showError,

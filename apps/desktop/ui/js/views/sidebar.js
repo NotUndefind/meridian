@@ -4,6 +4,7 @@ import { h, fill } from '../ui.js';
 import { icon } from '../icons.js';
 import { foldText } from '../format.js';
 import { groupObjects } from '../sidebar-model.js';
+import { settingsButton } from './settings-sheet.js';
 
 const KIND_ICON = { table: 'table', view: 'eye' };
 
@@ -29,7 +30,8 @@ export function createSidebar({ connection, onOpen, onDisconnect, onSelectDataba
   const nav = h('nav', { class: 'nav', 'aria-label': 'Objets de la base' }, h('p', { class: 'nav-hint' }, 'Chargement…'));
 
   const el = h('aside', { class: 'sidebar' },
-    h('div', { class: 'titlebar titlebar--sidebar', 'data-tauri-drag-region': true }),
+    h('div', { class: 'titlebar titlebar--sidebar', 'data-tauri-drag-region': true },
+      h('span', { class: 'topbar-spacer', 'data-tauri-drag-region': true }), settingsButton()),
     h('div', { class: 'ws-conn' },
       h('span', { class: 'nav-icon' }, icon('database')),
       h('span', { class: 'ws-conn-name', title: connection.file || connection.name }, connection.name),

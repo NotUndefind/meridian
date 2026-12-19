@@ -13,6 +13,7 @@ use meridian_core::model::{
 };
 use meridian_core::secrets::{db_password_key, ssh_secret_key, KeychainSecrets, SecretStore};
 use meridian_core::session::SessionManager;
+use meridian_core::settings::Settings;
 use meridian_core::sql::{split_statements, StatementSpan};
 use meridian_core::ssh::{trust_host_key, HostKeyFiles};
 use meridian_core::store::{ConnectionConfig, Engine, Group, SshAuth, Store, DEFAULT_SSH_PORT};
@@ -71,12 +72,14 @@ pub struct AppState {
     sessions: SessionManager,
     secrets: Arc<dyn SecretStore>,
     host_keys: HostKeyFiles,
+    dir: PathBuf,
 }
 
 impl AppState {
     pub fn new(dir: PathBuf, secrets: Arc<dyn SecretStore>, host_keys: HostKeyFiles) -> Self {
         Self {
             store: Mutex::new(Store::load(&dir)),
+            dir,
             host_keys,
             sessions: SessionManager::new(),
             secrets,
@@ -304,6 +307,18 @@ impl AppState {
             .find(|c| c.id == id)
             .cloned()
             .ok_or_else(|| CoreError::NotFound(format!("Connexion inconnue : {id}")))?)
+    }
+
+    /// Réglages lus à chaque appel : jamais d'erreur (défauts si le fichier est absent ou illisible).
+    pub fn get_settings(&self) -> Settings {
+        Settings::load(&self.dir)
+    }
+
+    /// Enregistre les réglages bornés et renvoie la version bornée.
+    pub fn save_settings(&self, settings: Settings) -> Result<Settings, CommandError> {
+        let settings = settings.normalized();
+        settings.save(&self.dir)?;
+        Ok(settings)
     }
 
     pub fn list_groups(&self) -> Vec<Group> {
@@ -537,6 +552,21 @@ mod tests {
 
     fn mem_state(dir: &Path) -> AppState {
         AppState::new(dir.into(), Arc::new(MemorySecrets::default()), files(dir))
+    }
+
+    #[test]
+    fn settings_default_then_saved_and_clamped() {
+        let dir = tempdir();
+        let st = mem_state(dir.path());
+        assert_eq!(st.get_settings(), Settings::default());
+        let saved = st
+            .save_settings(Settings {
+                page_size: 99999,
+                ..Settings::default()
+            })
+            .unwrap();
+        assert_eq!(saved.page_size, 1000);
+        assert_eq!(st.get_settings().page_size, 1000);
     }
 
     fn state_with_memory() -> (AppState, Arc<MemorySecrets>, TempDir) {

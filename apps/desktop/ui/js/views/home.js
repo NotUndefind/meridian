@@ -6,6 +6,7 @@ import { groupConnections } from '../connections-model.js';
 import { colorValue } from './connection-sheet.js';
 import { openMenu } from './menu.js';
 import { subtitle } from '../connections-model.js';
+import { settingsButton } from './settings-sheet.js';
 
 /**
  * Monte l'accueil dans `root`. Callbacks : onOpen(connection), onNew(), onImport(), onEdit(c), onCopyUrl(c, withPassword), onDelete(c).
@@ -15,7 +16,8 @@ export function mountHome(root, { onOpen, onNew, onImport, onEdit, onCopyUrl, on
   const list = h('div', { class: 'conn-sections' });
   fill(root,
     h('header', { class: 'topbar', 'data-tauri-drag-region': true },
-      h('div', { class: 'topbar-spacer', 'data-tauri-drag-region': true })),
+      h('div', { class: 'topbar-spacer', 'data-tauri-drag-region': true }),
+      settingsButton()),
     h('main', { class: 'home' },
       h('div', { class: 'home-inner' },
         h('div', { class: 'home-hero' },

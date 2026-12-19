@@ -10,6 +10,7 @@ import { mountHome } from './views/home.js';
 import { openConnectionSheet } from './views/connection-sheet.js';
 import { mountWorkspace } from './views/workspace.js';
 import { loadIcons } from './icons.js';
+import { loadSettings } from './views/settings-sheet.js';
 
 const state = { connections: [], groups: [], session: null };
 const appRoot = document.getElementById('app');
@@ -85,9 +86,10 @@ function showHome() {
   reload();
 }
 
-function init() {
+async function init() {
   if (!isTauri) document.documentElement.classList.add('is-browser');
   loadIcons();
+  await loadSettings(); // jamais d'erreur : valeurs par défaut en cas de souci
   showHome();
 }
 

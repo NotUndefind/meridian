@@ -4,6 +4,7 @@ pub mod export;
 pub mod model;
 pub mod secrets;
 pub mod session;
+pub mod settings;
 pub mod sql;
 pub mod ssh;
 pub mod store;

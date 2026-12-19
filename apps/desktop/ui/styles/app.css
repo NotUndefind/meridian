@@ -173,7 +173,7 @@ html.is-browser .topbar { padding-left: 14px; }
 
 .sidebar { display: flex; flex-direction: column; min-height: 0; background: var(--sidebar-bg); border-right: .5px solid var(--line-strong); }
 html.is-browser .sidebar { background: var(--sidebar-fallback); }
-.titlebar--sidebar { padding-left: var(--traffic); }
+.titlebar--sidebar { display: flex; align-items: center; padding: 0 8px 0 var(--traffic); }
 .ws-conn { display: flex; align-items: center; gap: 8px; padding: 2px 10px 8px 20px; flex: none; }
 .ws-conn .nav-icon { color: var(--accent-text); }
 .ws-conn-name { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -397,7 +397,7 @@ html.is-browser .sidebar { background: var(--sidebar-fallback); }
 
 /* ---------- Éditeur SQL (CodeMirror) ---------- */
 .sql-editor { display: flex; flex-direction: column; min-height: 0; height: 100%; background: var(--surface); }
-.cm-editor { flex: 1; min-height: 0; background: var(--surface); color: var(--ink); font-family: var(--font-mono); font-size: var(--fs-md); }
+.cm-editor { flex: 1; min-height: 0; background: var(--surface); color: var(--ink); font-family: var(--font-mono); font-size: var(--editor-font-size, 13px); }
 .cm-editor.cm-focused { outline: none; }
 .cm-scroller { font-family: inherit; line-height: 1.55; }
 .cm-content { caret-color: var(--accent-text); padding: 8px 0; }
@@ -441,3 +441,7 @@ html.is-browser .sidebar { background: var(--sidebar-fallback); }
 .result-messages { flex: 1; min-height: 0; margin: 0; padding: 8px 14px; overflow: auto; list-style: none; font-family: var(--font-mono); font-size: var(--fs-sm); -webkit-user-select: text; user-select: text; }
 .result-message { padding: 3px 0; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
 .result-message--error { color: var(--red); }
+
+/* ---------- Réglages ---------- */
+.field-hint { font-size: var(--fs-xs); color: var(--ink-3); }
+.field-input--num { width: 110px; }

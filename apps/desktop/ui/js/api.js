@@ -53,6 +53,8 @@ export const api = {
   parseConnectionUrl: (url) => invoke('parse_connection_url', { url }),
   connectionUrl: (id, withPassword = false) => invoke('connection_url', { id, withPassword }),
   deleteConnection: (id) => invoke('delete_connection', { id }),
+  getSettings: () => invoke('get_settings'),
+  saveSettings: (settings) => invoke('save_settings', { settings }),
   listGroups: () => invoke('list_groups'),
   saveGroup: (group) => invoke('save_group', { group }),
   deleteGroup: (id) => invoke('delete_group', { id }),
