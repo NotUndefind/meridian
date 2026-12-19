@@ -34,6 +34,16 @@ async function pickSshKey() {
   return typeof path === 'string' ? path : null;
 }
 
+/** Sélecteur d'enregistrement d'export → chemin, ou null si annulé. */
+async function pickExportPath(defaultName, format) {
+  if (!isTauri) return null;
+  const path = await tauri.dialog.save({
+    defaultPath: defaultName,
+    filters: [format === 'json' ? { name: 'JSON', extensions: ['json'] } : { name: 'CSV', extensions: ['csv'] }],
+  });
+  return typeof path === 'string' ? path : null;
+}
+
 export const api = {
   listConnections: () => invoke('list_connections'),
   // password / sshSecret : null = inchangé, '' = supprimer, sinon nouvelle valeur.
@@ -58,6 +68,12 @@ export const api = {
   runStatement: (sessionId, channel, sql) => invoke('run_statement', { sessionId, channel, sql }),
   cancelQuery: (sessionId, channelId) => invoke('cancel_query', { sessionId, channelId }),
   closeQueryChannel: (sessionId, channelId) => invoke('close_query_channel', { sessionId, channelId }),
+  getStructure: (sessionId, table) => invoke('get_structure', { sessionId, table }),
+  functionDdl: (sessionId, fn, detail) => invoke('function_ddl', { sessionId, function: fn, detail }),
+  exportData: (sessionId, exportId, source, options, path) => invoke('export_data', { sessionId, exportId, source, options, path }),
+  cancelExport: (sessionId, exportId) => invoke('cancel_export', { sessionId, exportId }),
+  onExportProgress: (cb) => tauri.event.listen('export-progress', (e) => cb(e.payload)),
+  pickExportPath,
   pickSqliteFile,
   pickSshKey,
 };
