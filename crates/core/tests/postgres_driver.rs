@@ -7,8 +7,8 @@ use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, QueryChannel,
-    RowCount, Sort, TableRef, Value,
+    Assign, Change, ColumnKind, ConstraintKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
+    QueryChannel, RowCount, Sort, TableRef, Value,
 };
 use meridian_core::store::SslMode;
 use serde_json::json;
@@ -17,6 +17,9 @@ use tokio::sync::RwLock;
 /// Le test de reconnexion coupe toutes les connexions « Meridian » : il prend le
 /// verrou en écriture, les autres tests en lecture, pour ne pas se gêner.
 static BACKENDS: RwLock<()> = RwLock::const_new(());
+
+/// Les tests de structure recréent les mêmes tables `s6_*` : un seul à la fois.
+static S6: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn driver() -> PostgresDriver {
     let (cfg, password) = common::pg_config();
@@ -50,12 +53,15 @@ async fn objects_lists_user_schemas_only() {
     let _g = BACKENDS.read().await;
     let objs = driver().await.objects("meridian").await.unwrap();
     let schemas: Vec<_> = objs.iter().map(|s| s.schema.clone().unwrap()).collect();
+    let schemas: Vec<_> = schemas.iter().filter(|s| *s != "s6_copy").collect();
     assert_eq!(schemas, ["billing", "public"]);
-    // Les tables `edit_*` et `q_*` sont créées par les tests d'écriture.
+    // Les tables `edit_*`, `q_*` et `s6_*` sont créées par les autres tests.
     let public: Vec<_> = objs[1]
         .objects
         .iter()
-        .filter(|o| !o.name.starts_with("edit_") && !o.name.starts_with("q_"))
+        .filter(|o| {
+            !o.name.starts_with("edit_") && !o.name.starts_with("q_") && !o.name.starts_with("s6_")
+        })
         .map(|o| (o.name.as_str(), o.kind))
         .collect();
     assert_eq!(
@@ -874,4 +880,189 @@ async fn pg_unpreparable_statement_still_runs() {
         Err(CoreError::Query(m)) => assert!(m.contains("syntax"), "{m}"),
         other => panic!("attendu Query, obtenu {other:?}"),
     }
+}
+
+const S6_SETUP: &str = "DROP TABLE IF EXISTS s6_child, s6_parent CASCADE; \
+CREATE TABLE s6_parent (id serial PRIMARY KEY, code text UNIQUE); \
+CREATE TABLE s6_child (a int, b int, total int GENERATED ALWAYS AS (a + b) STORED, pid int, \
+  CONSTRAINT s6_child_pk PRIMARY KEY (a, b), CONSTRAINT s6_pos CHECK (a >= 0), \
+  CONSTRAINT s6_fk FOREIGN KEY (pid) REFERENCES s6_parent(id) ON DELETE SET NULL); \
+CREATE UNIQUE INDEX s6_child_pid_partial ON s6_child(pid) WHERE pid IS NOT NULL;";
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_columns_types_and_defaults() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let d = driver().await;
+    let st = d.structure(&table("public", "tricky")).await.unwrap();
+    let ty = |n: &str| {
+        st.columns
+            .iter()
+            .find(|c| c.name == n)
+            .unwrap()
+            .type_name
+            .clone()
+    };
+    assert_eq!(ty("big"), "numeric(40,10)");
+    assert_eq!(ty("tags"), "text[]");
+    assert_eq!(ty("m"), "mood");
+    assert_eq!(ty("e"), "email");
+    let id = &st.columns[0];
+    assert!(id.primary_key && !id.nullable);
+
+    let parent = d.structure(&table("public", "s6_parent")).await.unwrap();
+    assert!(parent.columns[0]
+        .default
+        .as_deref()
+        .unwrap()
+        .contains("nextval("));
+    let child = d.structure(&table("public", "s6_child")).await.unwrap();
+    let total = child.columns.iter().find(|c| c.name == "total").unwrap();
+    assert!(total.generated.as_deref().unwrap().contains("a + b"));
+    assert!(total.default.is_none());
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_indexes_partial_unique() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let st = driver()
+        .await
+        .structure(&table("public", "s6_child"))
+        .await
+        .unwrap();
+    let partial = st
+        .indexes
+        .iter()
+        .find(|i| i.name == "s6_child_pid_partial")
+        .unwrap();
+    assert!(partial.unique && !partial.primary);
+    assert_eq!(partial.columns, ["pid"]);
+    assert!(partial
+        .predicate
+        .as_deref()
+        .unwrap()
+        .contains("pid IS NOT NULL"));
+    let pk = st.indexes.iter().find(|i| i.name == "s6_child_pk").unwrap();
+    assert!(pk.primary && pk.unique);
+    assert_eq!(pk.columns, ["a", "b"]);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_foreign_key_composite_and_actions() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let st = driver()
+        .await
+        .structure(&table("public", "s6_child"))
+        .await
+        .unwrap();
+    assert_eq!(st.foreign_keys.len(), 1);
+    let fk = &st.foreign_keys[0];
+    assert_eq!(fk.name, "s6_fk");
+    assert_eq!(fk.columns, ["pid"]);
+    assert_eq!(fk.ref_table.schema.as_deref(), Some("public"));
+    assert_eq!(fk.ref_table.name, "s6_parent");
+    assert_eq!(fk.ref_columns, ["id"]);
+    assert_eq!(fk.on_delete, "SET NULL");
+    assert_eq!(fk.on_update, "NO ACTION");
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_constraints() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let st = driver()
+        .await
+        .structure(&table("public", "s6_child"))
+        .await
+        .unwrap();
+    let pos = st.constraints.iter().find(|c| c.name == "s6_pos").unwrap();
+    assert_eq!(pos.kind, ConstraintKind::Check);
+    assert_eq!(pos.definition, "CHECK ((a >= 0))");
+    let pk = st
+        .constraints
+        .iter()
+        .find(|c| c.name == "s6_child_pk")
+        .unwrap();
+    assert_eq!(pk.kind, ConstraintKind::PrimaryKey);
+    assert!(st.constraints.iter().all(|c| c.name != "s6_fk"));
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_ddl_recreates_table() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let st = driver()
+        .await
+        .structure(&table("public", "s6_child"))
+        .await
+        .unwrap();
+    assert!(st.ddl.starts_with("CREATE TABLE \"public\".\"s6_child\""));
+    // Le DDL contient la clé étrangère (la table parente n'existe pas dans la copie) :
+    // on retire sa ligne, et on déplace les noms qualifiés vers le schéma de copie.
+    let ddl: String = st
+        .ddl
+        .lines()
+        .filter(|l| !l.contains("FOREIGN KEY"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\"public\".", "\"s6_copy\".")
+        .replace("public.", "s6_copy.");
+    // La virgule finale de la ligne précédant la clé étrangère est à retirer.
+    let ddl = ddl.replace(",\n)", "\n)");
+    common::pg_batch(&format!(
+        "DROP SCHEMA IF EXISTS s6_copy CASCADE; CREATE SCHEMA s6_copy; {ddl}"
+    ))
+    .await;
+    common::pg_batch("DROP SCHEMA s6_copy CASCADE").await;
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_view_matview_partitioned() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let v = d.structure(&table("public", "v_tricky")).await.unwrap();
+    assert!(v.ddl.starts_with("CREATE VIEW"), "{}", v.ddl);
+    assert_eq!(v.columns[0].name, "id");
+    let mv = d.structure(&table("public", "mv")).await.unwrap();
+    assert!(mv.ddl.starts_with("CREATE MATERIALIZED VIEW"), "{}", mv.ddl);
+    let p = d.structure(&table("public", "parted")).await.unwrap();
+    assert!(p.ddl.contains("PARTITION BY RANGE (id)"), "{}", p.ddl);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_other_schema() {
+    let _g = BACKENDS.read().await;
+    let st = driver()
+        .await
+        .structure(&table("billing", "invoices"))
+        .await
+        .unwrap();
+    assert_eq!(st.columns.len(), 1);
+    assert_eq!(st.columns[0].name, "id");
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_unknown_table_is_not_found() {
+    let _g = BACKENDS.read().await;
+    let err = driver()
+        .await
+        .structure(&table("public", "s6_nope"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)), "{err:?}");
 }
