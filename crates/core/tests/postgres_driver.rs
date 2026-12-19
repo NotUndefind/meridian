@@ -7,8 +7,8 @@ use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, ConstraintKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
-    QueryChannel, RowCount, Sort, TableRef, Value,
+    Assign, Change, ColumnKind, ConstraintKind, ExportSource, Filter, FilterOp, KeyPart,
+    ObjectKind, PageQuery, QueryChannel, RowCount, Sort, TableRef, Value,
 };
 use meridian_core::store::SslMode;
 use serde_json::json;
@@ -1142,5 +1142,209 @@ async fn pg_function_ddl_unknown_is_error() {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::NotFound(_)), "{detail}: {err:?}");
+    }
+}
+
+fn export_channel(id: &str) -> QueryChannel {
+    QueryChannel {
+        id: id.into(),
+        database: None,
+    }
+}
+
+fn export_table(t: TableRef, sort: Vec<Sort>, filters: Vec<Filter>) -> ExportSource {
+    ExportSource::Table {
+        table: t,
+        sort,
+        filters,
+    }
+}
+
+fn export_query(sql: &str) -> ExportSource {
+    ExportSource::Query {
+        database: None,
+        sql: sql.into(),
+    }
+}
+
+fn sort_by(column: &str, descending: bool) -> Vec<Sort> {
+    vec![Sort {
+        column: column.into(),
+        descending,
+    }]
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_big_table_streams() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let src = export_table(table("public", "big"), vec![], vec![]);
+    // Délai large : un build de debug convertit 1,2 M lignes bien plus lentement.
+    let (rows, max_batch, sent) = tokio::time::timeout(
+        Duration::from_secs(600),
+        common::count_export(&d, &export_channel("e-big"), &src),
+    )
+    .await
+    .expect("export trop lent");
+    assert_eq!(rows, 1_200_000);
+    assert_eq!(sent, 1_200_000);
+    assert_eq!(max_batch, 500);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_values_match_page() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let page = d.page(&by_id(table("public", "tricky"))).await.unwrap();
+    let src = export_table(table("public", "tricky"), sort_by("id", false), vec![]);
+    let (columns, rows, _) = common::collect(&d, &export_channel("e-values"), &src).await;
+    assert_eq!(columns, page.columns);
+    assert_eq!(rows.len(), page.rows.len());
+    for (i, (got, want)) in rows[0].iter().zip(&page.rows[0]).enumerate() {
+        if !matches!(want, Value::Bytes { .. }) {
+            assert_eq!(got, want, "colonne {}", columns[i].name);
+        }
+    }
+    let cell = |name: &str| &rows[0][columns.iter().position(|c| c.name == name).unwrap()];
+    assert_eq!(cell("f"), &Value::Decimal("NaN".into()));
+    assert!(matches!(cell("iv"), Value::Unknown { type_name, .. } if type_name == "interval"));
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_bytea_complete() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let src = export_table(
+        table("public", "tricky"),
+        vec![],
+        vec![filter("id", FilterOp::Eq, "2")],
+    );
+    let (columns, rows, _) = common::collect(&d, &export_channel("e-bytea"), &src).await;
+    let b = columns.iter().position(|c| c.name == "b").unwrap();
+    match &rows[0][b] {
+        Value::Bytes { len, preview_hex } => {
+            assert_eq!(*len, 5_000_000);
+            assert_eq!(preview_hex.len(), 10_000_000);
+            assert!(preview_hex.starts_with("abab"));
+        }
+        v => panic!("attendu Bytes, obtenu {v:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_query_source_full_bytea() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let ch = export_channel("e-query");
+    let (columns, rows, _) =
+        common::collect(&d, &ch, &export_query("SELECT b FROM tricky WHERE id = 1")).await;
+    assert_eq!(columns[0].name, "b");
+    assert_eq!(
+        rows,
+        [vec![Value::Bytes {
+            len: 2,
+            preview_hex: "00ff".into()
+        }]]
+    );
+    // Au-delà des 32 octets de l'aperçu des résultats SQL : valeur entière.
+    let (_, rows, _) =
+        common::collect(&d, &ch, &export_query("SELECT b FROM tricky WHERE id = 2")).await;
+    assert!(
+        matches!(&rows[0][0], Value::Bytes { len: 5_000_000, preview_hex } if preview_hex.len() == 10_000_000)
+    );
+    let err = d
+        .export(
+            &ch,
+            &export_query("SET search_path = public"),
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Query(m) if m.contains("rien à exporter")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_dates_edge_values() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(
+        "DROP TABLE IF EXISTS s6_dates; \
+         CREATE TABLE s6_dates (d date, ts timestamp, tz timestamptz, t time); \
+         INSERT INTO s6_dates VALUES ('infinity', 'infinity', '-infinity', '24:00:00'), \
+           ('0001-01-01 BC', '0001-01-01 00:00:00 BC', NULL, '00:00:00')",
+    )
+    .await;
+    let d = driver().await;
+    let mut q = by_id(table("public", "s6_dates"));
+    q.sort = sort_by("t", false);
+    let page = d.page(&q).await.unwrap();
+    let src = export_table(table("public", "s6_dates"), sort_by("t", false), vec![]);
+    let (columns, rows, _) = common::collect(&d, &export_channel("e-dates"), &src).await;
+    assert_eq!(columns, page.columns);
+    assert_eq!(rows, page.rows);
+    assert_eq!(rows.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_filters_and_sort() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let src = export_table(
+        table("public", "tricky"),
+        vec![],
+        vec![filter("id", FilterOp::Eq, "1")],
+    );
+    let (_, rows, _) = common::collect(&d, &export_channel("e-filter"), &src).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], Value::Int(1));
+    let src = export_table(
+        table("public", "big"),
+        sort_by("id", true),
+        vec![filter("id", FilterOp::Le, "3")],
+    );
+    let (_, rows, _) = common::collect(&d, &export_channel("e-sort"), &src).await;
+    assert_eq!(
+        rows,
+        [
+            vec![Value::Int(3)],
+            vec![Value::Int(2)],
+            vec![Value::Int(1)]
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_cancel() {
+    let _g = BACKENDS.read().await;
+    let d = std::sync::Arc::new(driver().await);
+    let big = || export_table(table("public", "big"), vec![], vec![]);
+    let one = export_query("SELECT 1");
+    for drop_receiver in [false, true] {
+        let (outcome, received, elapsed) = common::stop_export_after_first_batch(
+            std::sync::Arc::clone(&d),
+            "e-cancel",
+            None,
+            big(),
+            drop_receiver,
+        )
+        .await;
+        assert!(matches!(outcome, Err(CoreError::Cancelled)), "{outcome:?}");
+        assert!(received < 1_200_000, "{received}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        // Le même canal sert encore, un nouveau aussi.
+        let (_, rows, _) = common::collect(&*d, &export_channel("e-cancel"), &one).await;
+        assert_eq!(rows, [vec![Value::Int(1)]], "{drop_receiver}");
+        let (_, rows, _) = common::collect(&*d, &export_channel("e-cancel-next"), &one).await;
+        assert_eq!(rows, [vec![Value::Int(1)]], "{drop_receiver}");
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,9 +12,10 @@ use postgres_native_tls::MakeTlsConnector;
 use tokio::sync::Mutex;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{to_sql_checked, Format, IsNull, Kind, ToSql, Type};
-use tokio_postgres::{CancelToken, Client, NoTls, SimpleQueryMessage, SimpleQueryRow};
+use tokio_postgres::{CancelToken, Client, NoTls, Row, SimpleQueryMessage, SimpleQueryRow};
 
 mod ddl;
+mod export;
 
 use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
@@ -61,6 +63,10 @@ struct PgChannel {
     client: Mutex<Client>,
     /// Pris à l'ouverture : `cancel` l'utilise sans verrouiller `client`.
     cancel: CancelToken,
+    /// Annulation demandée pendant l'export en cours (remis à faux par chaque export) :
+    /// une demande arrivée au serveur avant le début de la lecture serait perdue,
+    /// l'export lit donc aussi ce drapeau entre deux lignes.
+    cancelled: AtomicBool,
 }
 
 /// Usage d'un client : `count` a le sien, pour qu'un `COUNT(*)` lent ne bloque
@@ -228,6 +234,7 @@ impl PostgresDriver {
             database: db.to_string(),
             cancel: client.cancel_token(),
             client: Mutex::new(client),
+            cancelled: AtomicBool::new(false),
         });
         self.lock_channels()
             .insert(ch.id.clone(), Arc::clone(&channel));
@@ -237,6 +244,8 @@ impl PostgresDriver {
     /// Demande au serveur d'interrompre l'instruction en cours de `channel`
     /// (nouvelle connexion, comme l'exige le protocole).
     async fn cancel_running(&self, channel: &PgChannel) -> Result<()> {
+        // Posé avant l'envoi : un export le voit même si la demande arrive trop tôt au serveur.
+        channel.cancelled.store(true, Ordering::SeqCst);
         let sent = if self.ssl != SslMode::Off {
             let tls = MakeTlsConnector::new(tls_connector(self.ssl)?);
             channel.cancel.cancel_query(tls).await
@@ -502,37 +511,8 @@ impl Driver for PostgresDriver {
 
     async fn page(&self, q: &PageQuery) -> Result<Page> {
         let client = self.client_for(&q.table, Purpose::Browse).await?;
-        let stmt = client
-            .prepare(&format!(
-                "SELECT * FROM {}",
-                qualified_table(&Postgres, &q.table)
-            ))
-            .await
-            .map_err(query_err)?;
-        let types: Vec<Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
-        let columns: Vec<Column> = stmt
-            .columns()
-            .iter()
-            .map(|c| Column {
-                name: c.name().to_string(),
-                type_name: type_name(c.type_()),
-                editable: is_editable(c.type_()),
-                kind: column_kind(c.type_()),
-                enum_values: enum_values(c.type_()),
-            })
-            .collect();
-        let projected: Vec<(String, Projection)> = columns
-            .iter()
-            .zip(&types)
-            .map(|(c, t)| {
-                let p = if is_bytea(t) {
-                    Projection::BytesPreview
-                } else {
-                    Projection::Text
-                };
-                (c.name.clone(), p)
-            })
-            .collect();
+        let (columns, types) = table_columns(&client, &q.table).await?;
+        let projected = projections(&columns, &types, Projection::BytesPreview);
         let built = select_page_projected(&Postgres, q, &projected);
         let params = text_params(&built);
         let rows = client
@@ -543,28 +523,7 @@ impl Driver for PostgresDriver {
         let limit = q.limit as usize;
         let mut out = Vec::with_capacity(rows.len().min(limit + 1));
         for row in &rows {
-            let mut cells = Vec::with_capacity(types.len());
-            for (i, ty) in types.iter().enumerate() {
-                let name = format!("_m{i}");
-                let cell = if is_bytea(ty) {
-                    let len: Option<i32> = row
-                        .try_get(format!("{name}_len").as_str())
-                        .map_err(query_err)?;
-                    let hex: Option<String> = row.try_get(name.as_str()).map_err(query_err)?;
-                    match len {
-                        None => Value::Null,
-                        Some(len) => Value::Bytes {
-                            len: usize::try_from(len).unwrap_or(0),
-                            preview_hex: hex.unwrap_or_default(),
-                        },
-                    }
-                } else {
-                    let text: Option<&str> = row.try_get(name.as_str()).map_err(query_err)?;
-                    text.map_or(Value::Null, |t| pg_text_to_value(ty, t))
-                };
-                cells.push(cell);
-            }
-            out.push(cells);
+            out.push(projected_row(row, &types)?);
         }
         let has_more = out.len() > limit;
         out.truncate(limit);
@@ -885,7 +844,7 @@ impl Driver for PostgresDriver {
                 SimpleQueryMessage::Row(row) => {
                     total_rows += 1;
                     if rows.len() < keep {
-                        rows.push(result_row(&row, &types)?);
+                        rows.push(result_row(&row, &types, Some(RESULT_PREVIEW_BYTES))?);
                     }
                 }
                 SimpleQueryMessage::CommandComplete(n) if columns.is_empty() => {
@@ -937,11 +896,15 @@ impl Driver for PostgresDriver {
 
     async fn export(
         &self,
-        _ch: &QueryChannel,
-        _src: &ExportSource,
-        _tx: tokio::sync::mpsc::Sender<ExportBatch>,
+        ch: &QueryChannel,
+        src: &ExportSource,
+        tx: tokio::sync::mpsc::Sender<ExportBatch>,
     ) -> Result<u64> {
-        Err(CoreError::Unsupported("Export non disponible.".into()))
+        let channel = self.channel(ch).await?;
+        let client = channel.client.lock().await;
+        // Remis à faux verrou pris : une demande visant une instruction précédente ne compte pas.
+        channel.cancelled.store(false, Ordering::SeqCst);
+        export::stream(self, &channel, &client, src, tx).await
     }
 
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
@@ -1003,8 +966,72 @@ fn result_column(name: &str, ty: &Type) -> Column {
     }
 }
 
+/// Colonnes d'une lecture de table (`page`, export) et leurs types.
+async fn table_columns(client: &Client, t: &TableRef) -> Result<(Vec<Column>, Vec<Type>)> {
+    let stmt = client
+        .prepare(&format!("SELECT * FROM {}", qualified_table(&Postgres, t)))
+        .await
+        .map_err(query_err)?;
+    let types: Vec<Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
+    let columns = stmt
+        .columns()
+        .iter()
+        .map(|c| Column {
+            name: c.name().to_string(),
+            type_name: type_name(c.type_()),
+            editable: is_editable(c.type_()),
+            kind: column_kind(c.type_()),
+            enum_values: enum_values(c.type_()),
+        })
+        .collect();
+    Ok((columns, types))
+}
+
+/// Lecture de chaque colonne : texte, ou `bytes` (aperçu ou valeur entière) pour un `bytea`.
+fn projections(columns: &[Column], types: &[Type], bytes: Projection) -> Vec<(String, Projection)> {
+    columns
+        .iter()
+        .zip(types)
+        .map(|(c, t)| {
+            let p = if is_bytea(t) { bytes } else { Projection::Text };
+            (c.name.clone(), p)
+        })
+        .collect()
+}
+
+/// Convertit une ligne lue avec [`projections`] (colonnes `_m{i}`, `_m{i}_len`).
+fn projected_row(row: &Row, types: &[Type]) -> Result<Vec<Value>> {
+    let mut cells = Vec::with_capacity(types.len());
+    for (i, ty) in types.iter().enumerate() {
+        let name = format!("_m{i}");
+        let cell = if is_bytea(ty) {
+            let len: Option<i32> = row
+                .try_get(format!("{name}_len").as_str())
+                .map_err(query_err)?;
+            let hex: Option<String> = row.try_get(name.as_str()).map_err(query_err)?;
+            match len {
+                None => Value::Null,
+                Some(len) => Value::Bytes {
+                    len: usize::try_from(len).unwrap_or(0),
+                    preview_hex: hex.unwrap_or_default(),
+                },
+            }
+        } else {
+            let text: Option<&str> = row.try_get(name.as_str()).map_err(query_err)?;
+            text.map_or(Value::Null, |t| pg_text_to_value(ty, t))
+        };
+        cells.push(cell);
+    }
+    Ok(cells)
+}
+
 /// Convertit une ligne reçue au format texte ; `types` donne le type de chaque colonne.
-fn result_row(row: &SimpleQueryRow, types: &[Type]) -> Result<Vec<Value>> {
+/// `preview_bytes` : octets gardés d'un `bytea` (`None` : tous, pour l'export).
+fn result_row(
+    row: &SimpleQueryRow,
+    types: &[Type],
+    preview_bytes: Option<usize>,
+) -> Result<Vec<Value>> {
     types
         .iter()
         .enumerate()
@@ -1012,19 +1039,23 @@ fn result_row(row: &SimpleQueryRow, types: &[Type]) -> Result<Vec<Value>> {
             let text = row.try_get(i).map_err(query_err)?;
             Ok(match text {
                 None => Value::Null,
-                Some(t) if is_bytea(ty) => bytea_value(t),
+                Some(t) if is_bytea(ty) => bytea_value(t, preview_bytes),
                 Some(t) => pg_text_to_value(ty, t),
             })
         })
         .collect()
 }
 
-/// `bytea` au format `\x…` : longueur en octets et aperçu des premiers octets.
-fn bytea_value(text: &str) -> Value {
+/// `bytea` au format `\x…` : longueur en octets et hexadécimal des `preview_bytes`
+/// premiers octets (`None` : tous).
+fn bytea_value(text: &str, preview_bytes: Option<usize>) -> Value {
     match text.strip_prefix("\\x") {
         Some(hex) => Value::Bytes {
             len: hex.len() / 2,
-            preview_hex: hex[..hex.len().min(RESULT_PREVIEW_BYTES * 2)].to_string(),
+            preview_hex: match preview_bytes {
+                Some(n) => hex[..hex.len().min(n * 2)].to_string(),
+                None => hex.to_string(),
+            },
         },
         None => Value::Unknown {
             type_name: "bytea".into(),
@@ -1497,13 +1528,27 @@ mod tests {
     #[test]
     fn bytea_preview_keeps_32_bytes() {
         assert_eq!(
-            bytea_value(&format!("\\x{}", "ab".repeat(40))),
+            bytea_value(
+                &format!("\\x{}", "ab".repeat(40)),
+                Some(RESULT_PREVIEW_BYTES)
+            ),
             Value::Bytes {
                 len: 40,
                 preview_hex: "ab".repeat(32)
             }
         );
-        assert!(matches!(bytea_value("abc"), Value::Unknown { .. }));
+        assert!(matches!(bytea_value("abc", None), Value::Unknown { .. }));
+    }
+
+    #[test]
+    fn bytea_without_limit_keeps_everything() {
+        assert_eq!(
+            bytea_value(&format!("\\x{}", "ab".repeat(40)), None),
+            Value::Bytes {
+                len: 40,
+                preview_hex: "ab".repeat(40)
+            }
+        );
     }
 
     #[test]

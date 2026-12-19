@@ -1,6 +1,7 @@
 pub mod connect;
 pub mod mysql;
 pub mod postgres;
+mod sink;
 pub mod sqlite;
 
 /// Suffixe ajouté aux erreurs TLS quand le certificat est vérifié.

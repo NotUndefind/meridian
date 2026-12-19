@@ -6,8 +6,8 @@ use meridian_core::driver::mysql::MySqlDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, QueryChannel,
-    RowCount, Sort, TableRef, Value,
+    Assign, Change, ColumnKind, ExportSource, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
+    QueryChannel, RowCount, Sort, TableRef, Value,
 };
 use meridian_core::store::{ConnectionConfig, SslMode};
 use serde_json::json;
@@ -1127,5 +1127,212 @@ async fn mysql_function_ddl() {
             let err = d.function_ddl(&t("touch"), bad).await.unwrap_err();
             assert!(matches!(err, CoreError::Query(_)), "{server}: {err:?}");
         }
+    }
+}
+
+fn export_channel(id: &str) -> QueryChannel {
+    QueryChannel {
+        id: id.into(),
+        database: None,
+    }
+}
+
+fn export_table(name: &str, filters: Vec<Filter>) -> ExportSource {
+    ExportSource::Table {
+        table: TableRef {
+            database: Some("meridian".into()),
+            schema: None,
+            name: name.into(),
+        },
+        sort: vec![Sort {
+            column: "id".into(),
+            descending: false,
+        }],
+        filters,
+    }
+}
+
+fn export_query(sql: &str) -> ExportSource {
+    ExportSource::Query {
+        database: None,
+        sql: sql.into(),
+    }
+}
+
+/// `s6_many` : ids 1 à 20 000 (CTE récursive de profondeur 200, sous la limite par défaut de MySQL).
+const S6_MANY: &str = "DROP TABLE IF EXISTS s6_many; \
+    CREATE TABLE s6_many (id INT PRIMARY KEY); \
+    INSERT INTO s6_many \
+      WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 199) \
+      SELECT a.n * 100 + b.n + 1 FROM s a, s b WHERE b.n < 100";
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_values_match_page() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let page = d.page(&by_id(tricky(), 300)).await.unwrap();
+        let (columns, rows, _) = common::collect(
+            &d,
+            &export_channel("e-values"),
+            &export_table("tricky", vec![]),
+        )
+        .await;
+        assert_eq!(columns, page.columns, "{server}");
+        assert_eq!(rows.len(), page.rows.len(), "{server}");
+        for (i, (got, want)) in rows[0].iter().zip(&page.rows[0]).enumerate() {
+            if !matches!(want, Value::Bytes { .. }) {
+                assert_eq!(got, want, "{server} : {}", columns[i].name);
+            }
+        }
+        let cell = |name: &str| &rows[0][columns.iter().position(|c| c.name == name).unwrap()];
+        assert_eq!(
+            cell("ubig"),
+            &Value::Decimal("18446744073709551615".into()),
+            "{server}"
+        );
+        assert_eq!(cell("t"), &Value::Time("-838:59:59".into()), "{server}");
+        assert_eq!(
+            cell("at"),
+            &Value::Timestamp("2026-01-02 03:04:05.123456".into()),
+            "{server}"
+        );
+        assert_eq!(cell("s"), &Value::Text("émoji 🚀".into()), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_blob_complete() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let ch = export_channel("e-blob");
+        let src = export_table("tricky", vec![filter("id", FilterOp::Eq, "2")]);
+        let (columns, rows, _) = common::collect(&d, &ch, &src).await;
+        let b = columns.iter().position(|c| c.name == "b").unwrap();
+        let (_, from_query, _) =
+            common::collect(&d, &ch, &export_query("SELECT b FROM tricky WHERE id = 2")).await;
+        for cell in [&rows[0][b], &from_query[0][0]] {
+            match cell {
+                Value::Bytes { len, preview_hex } => {
+                    assert_eq!(*len, 5_000_000, "{server}");
+                    assert_eq!(preview_hex.len(), 10_000_000, "{server}");
+                    assert!(preview_hex.starts_with("abab"), "{server}");
+                }
+                v => panic!("{server} : attendu Bytes, obtenu {v:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_zero_date() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "SET SESSION sql_mode = ''; DROP TABLE IF EXISTS s6_dates; \
+             CREATE TABLE s6_dates (id INT PRIMARY KEY, d DATE, dt DATETIME); \
+             INSERT INTO s6_dates VALUES (1, '0000-00-00', '0000-00-00 00:00:00')",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let mut q = by_id(tricky(), 300);
+        q.table.name = "s6_dates".into();
+        let page = d.page(&q).await.unwrap();
+        let (columns, rows, _) = common::collect(
+            &d,
+            &export_channel("e-zero"),
+            &export_table("s6_dates", vec![]),
+        )
+        .await;
+        assert_eq!(columns, page.columns, "{server}");
+        assert_eq!(rows, page.rows, "{server}");
+        assert_eq!(rows.len(), 1, "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_many_rows_streams() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch((cfg.clone(), pw.clone()), S6_MANY).await;
+        let d = driver(&cfg, &pw).await;
+        let (_, rows, max_batch) = common::collect(
+            &d,
+            &export_channel("e-many"),
+            &export_table("s6_many", vec![]),
+        )
+        .await;
+        assert_eq!(rows.len(), 20_000, "{server}");
+        assert_eq!(max_batch, 500, "{server}");
+        assert_eq!(rows[0], [Value::Int(1)], "{server}");
+        assert_eq!(rows[19_999], [Value::Int(20_000)], "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_cancel() {
+    let _s = S6.lock().await;
+    let one = export_query("SELECT 1");
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch((cfg.clone(), pw.clone()), S6_MANY).await;
+        let d = std::sync::Arc::new(driver(&cfg, &pw).await);
+        for drop_receiver in [false, true] {
+            // 20 000 lignes à 1 ms : au moins 20 s si rien ne l'arrête.
+            let (outcome, received, elapsed) = common::stop_export_after_first_batch(
+                std::sync::Arc::clone(&d),
+                "e-cancel",
+                None,
+                export_query("SELECT *, SLEEP(0.001) FROM s6_many"),
+                drop_receiver,
+            )
+            .await;
+            let case = format!("{server}, drop_receiver = {drop_receiver}");
+
+            assert!(
+                matches!(outcome, Err(CoreError::Cancelled)),
+                "{case} : {outcome:?}"
+            );
+            assert!(received < 20_000, "{case} : {received}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(10),
+                "{case} : {elapsed:?}"
+            );
+            // Le même canal sert encore, un nouveau aussi.
+            let (_, rows, _) = common::collect(&*d, &export_channel("e-cancel"), &one).await;
+            assert_eq!(rows, [vec![Value::Int(1)]], "{case}");
+            let (_, rows, _) = common::collect(&*d, &export_channel("e-cancel-next"), &one).await;
+            assert_eq!(rows, [vec![Value::Int(1)]], "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_uses_channel_database() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let ch = QueryChannel {
+            id: "e-db".into(),
+            database: Some("meridian_other".into()),
+        };
+        let (_, rows, _) = common::collect(&d, &ch, &export_query("SELECT DATABASE()")).await;
+        assert_eq!(
+            rows,
+            [vec![Value::Text("meridian_other".into())]],
+            "{server}"
+        );
+        let err = d
+            .export(&ch, &export_query("DO 1"), tokio::sync::mpsc::channel(8).0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Query(m) if m.contains("rien à exporter")),
+            "{server} : {err:?}"
+        );
     }
 }

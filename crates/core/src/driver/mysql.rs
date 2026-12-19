@@ -1,3 +1,4 @@
+mod export;
 mod structure;
 mod value;
 
@@ -77,8 +78,9 @@ struct MyChannel {
     conn: tokio::sync::Mutex<Conn>,
     /// Identifiant serveur de la connexion, visé par `KILL QUERY` sans verrouiller `conn`.
     conn_id: u32,
-    /// Annulation demandée pendant le `run` en cours : un `SLEEP` interrompu renvoie 1
-    /// au lieu d'une erreur, seul ce drapeau distingue alors l'annulation.
+    /// Annulation demandée pendant le `run` ou l'export en cours : un `SLEEP` interrompu
+    /// renvoie 1 au lieu d'une erreur, seul ce drapeau distingue alors l'annulation ;
+    /// l'export le lit aussi entre deux lignes.
     cancel_requested: AtomicBool,
 }
 
@@ -149,6 +151,35 @@ impl MySqlDriver {
                 c.enum_values = values;
             }
         }
+    }
+
+    /// Colonnes d'une lecture de table (`page`, export), valeurs des enums comprises,
+    /// et pour chacune : lue en aperçu binaire ?
+    async fn table_columns(
+        &self,
+        conn: &mut Conn,
+        t: &TableRef,
+    ) -> Result<(Vec<Column>, Vec<bool>)> {
+        let stmt = conn
+            .prep(format!("SELECT * FROM {}", qualified_table(&MySql, t)))
+            .await
+            .map_err(query_err)?;
+        let table_columns = stmt.columns();
+        let binary: Vec<bool> = table_columns.iter().map(value::is_binary).collect();
+        let mut columns: Vec<Column> = table_columns
+            .iter()
+            .map(|c| Column {
+                name: c.name_str().into_owned(),
+                type_name: value::type_name(c),
+                editable: !value::is_binary(c) && value::type_name(c) != "vector",
+                kind: value::column_kind(c),
+                enum_values: vec![],
+            })
+            .collect();
+        if columns.iter().any(|c| c.kind == ColumnKind::Enum) {
+            self.fill_enum_values(conn, t, &mut columns).await;
+        }
+        Ok((columns, binary))
     }
 
     /// Connexion du pool ; son ouverture est bornée par `connect_timeout`.
@@ -392,41 +423,8 @@ impl Driver for MySqlDriver {
 
     async fn page(&self, q: &PageQuery) -> Result<Page> {
         let mut conn = self.conn().await?;
-        let stmt = conn
-            .prep(format!(
-                "SELECT * FROM {}",
-                qualified_table(&MySql, &q.table)
-            ))
-            .await
-            .map_err(query_err)?;
-        let table_columns = stmt.columns();
-        let binary: Vec<bool> = table_columns.iter().map(value::is_binary).collect();
-        let mut columns: Vec<Column> = table_columns
-            .iter()
-            .map(|c| Column {
-                name: c.name_str().into_owned(),
-                type_name: value::type_name(c),
-                editable: !value::is_binary(c) && value::type_name(c) != "vector",
-                kind: value::column_kind(c),
-                enum_values: vec![],
-            })
-            .collect();
-        if columns.iter().any(|c| c.kind == ColumnKind::Enum) {
-            self.fill_enum_values(&mut conn, &q.table, &mut columns)
-                .await;
-        }
-        let projected: Vec<(String, Projection)> = columns
-            .iter()
-            .zip(&binary)
-            .map(|(c, &bin)| {
-                let p = if bin {
-                    Projection::BytesPreview
-                } else {
-                    Projection::Plain
-                };
-                (c.name.clone(), p)
-            })
-            .collect();
+        let (columns, binary) = self.table_columns(&mut conn, &q.table).await?;
+        let projected = projections(&columns, &binary, Projection::BytesPreview);
         let built = select_page_projected(&MySql, q, &projected);
         let rows: Vec<Row> = conn
             .exec_iter(built.sql.as_str(), to_params(&built.params))
@@ -439,21 +437,7 @@ impl Driver for MySqlDriver {
         let limit = q.limit as usize;
         let mut out = Vec::with_capacity(rows.len().min(limit + 1));
         for row in rows {
-            let result_columns = row.columns();
-            let mut it = result_columns.iter().zip(row.unwrap());
-            let mut cells = Vec::with_capacity(binary.len());
-            for &bin in &binary {
-                let cell = if bin {
-                    // `_m{i}_len` puis `_m{i}` (aperçu hexadécimal).
-                    let len = it.next().map(|(_, v)| v);
-                    let hex = it.next().map(|(_, v)| v);
-                    preview_cell(len, hex)
-                } else {
-                    it.next().map_or(Value::Null, |(c, v)| mysql_to_value(c, v))
-                };
-                cells.push(cell);
-            }
-            out.push(cells);
+            out.push(projected_row(row, &binary));
         }
         let has_more = out.len() > limit;
         out.truncate(limit);
@@ -609,11 +593,15 @@ impl Driver for MySqlDriver {
 
     async fn export(
         &self,
-        _ch: &QueryChannel,
-        _src: &ExportSource,
-        _tx: tokio::sync::mpsc::Sender<ExportBatch>,
+        ch: &QueryChannel,
+        src: &ExportSource,
+        tx: tokio::sync::mpsc::Sender<ExportBatch>,
     ) -> Result<u64> {
-        Err(CoreError::Unsupported("Export non disponible.".into()))
+        let channel = self.channel(ch).await?;
+        let mut conn = channel.conn.lock().await;
+        // Remis à faux verrou pris, comme dans `run`.
+        channel.cancel_requested.store(false, Ordering::SeqCst);
+        export::stream(self, &channel, &mut conn, src, tx).await
     }
 
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
@@ -739,8 +727,43 @@ async fn read_enum_columns(conn: &mut Conn, t: &TableRef) -> Option<EnumColumns>
     )
 }
 
-/// Cellule binaire à partir de sa taille (`OCTET_LENGTH`) et de son aperçu hexadécimal.
-fn preview_cell(len: Option<mysql_async::Value>, hex: Option<mysql_async::Value>) -> Value {
+/// Lecture de chaque colonne : telle quelle, ou `bytes` (aperçu ou valeur entière) si binaire.
+fn projections(
+    columns: &[Column],
+    binary: &[bool],
+    bytes: Projection,
+) -> Vec<(String, Projection)> {
+    columns
+        .iter()
+        .zip(binary)
+        .map(|(c, &bin)| {
+            let p = if bin { bytes } else { Projection::Plain };
+            (c.name.clone(), p)
+        })
+        .collect()
+}
+
+/// Convertit une ligne lue avec [`projections`] (colonnes `_m{i}`, `_m{i}_len`).
+fn projected_row(row: Row, binary: &[bool]) -> Vec<Value> {
+    let result_columns = row.columns();
+    let mut it = result_columns.iter().zip(row.unwrap());
+    let mut cells = Vec::with_capacity(binary.len());
+    for &bin in binary {
+        let cell = if bin {
+            // `_m{i}_len` puis `_m{i}` (hexadécimal).
+            let len = it.next().map(|(_, v)| v);
+            let hex = it.next().map(|(_, v)| v);
+            hex_cell(len, hex)
+        } else {
+            it.next().map_or(Value::Null, |(c, v)| mysql_to_value(c, v))
+        };
+        cells.push(cell);
+    }
+    cells
+}
+
+/// Cellule binaire à partir de sa taille (`OCTET_LENGTH`) et de son hexadécimal (aperçu ou entier).
+fn hex_cell(len: Option<mysql_async::Value>, hex: Option<mysql_async::Value>) -> Value {
     use mysql_async::Value as My;
     let len = match len {
         Some(My::Int(n)) => usize::try_from(n).unwrap_or(0),
@@ -939,16 +962,16 @@ mod tests {
     }
 
     #[test]
-    fn preview_cell_reads_length_and_hex() {
+    fn hex_cell_reads_length_and_hex() {
         use mysql_async::Value as My;
         assert_eq!(
-            preview_cell(Some(My::Int(2)), Some(My::Bytes(b"00ff".to_vec()))),
+            hex_cell(Some(My::Int(2)), Some(My::Bytes(b"00ff".to_vec()))),
             Value::Bytes {
                 len: 2,
                 preview_hex: "00ff".into()
             }
         );
-        assert_eq!(preview_cell(Some(My::NULL), Some(My::NULL)), Value::Null);
+        assert_eq!(hex_cell(Some(My::NULL), Some(My::NULL)), Value::Null);
     }
 
     #[test]
