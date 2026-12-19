@@ -3,6 +3,7 @@
 
 import { api, errorMessage } from '../api.js';
 import { h, toast, button } from '../ui.js';
+import { functionLabel } from '../sidebar-model.js';
 
 /** Copie `text` dans le presse-papiers, avec un toast. */
 export function copyDdl(text) {
@@ -24,7 +25,7 @@ export function createDdlTab({ sessionId, fn, detail }) {
   const copyButton = button('Copier le DDL', { size: 'sm', onClick: () => copyDdl(ddl), attrs: { disabled: true } });
   const body = h('div', { class: 'ddl-body' }, h('p', { class: 'nav-hint' }, 'Chargement…'));
   const el = h('div', { class: 'ws-tab ddl-tab' },
-    h('div', { class: 'ws-toolbar' }, h('span', { class: 'ws-toolbar-title' }, detail ? `${fn.name}(${detail})` : fn.name),
+    h('div', { class: 'ws-toolbar' }, h('span', { class: 'ws-toolbar-title' }, functionLabel({ kind: 'function', ...fn, detail })),
       h('span', { class: 'ws-toolbar-spacer' }), copyButton),
     body);
 

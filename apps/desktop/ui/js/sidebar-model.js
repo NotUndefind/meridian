@@ -11,6 +11,12 @@ export function pickDatabase(databases, preferred) {
 const byName = (a, b) => a.name.localeCompare(b.name, 'fr') || String(a.detail ?? '').localeCompare(String(b.detail ?? ''), 'fr');
 const KINDS = [{ kind: 'table', label: 'Tables' }, { kind: 'view', label: 'Vues' }, { kind: 'function', label: 'Fonctions' }];
 
+/** Libellé d'un objet : PG `nom(arguments)` (`nom()` sans argument), MySQL et autres `nom` (detail = FUNCTION | PROCEDURE). */
+export function functionLabel(o) {
+  if (o.kind !== 'function' || o.detail === 'FUNCTION' || o.detail === 'PROCEDURE' || o.schema == null) return o.name;
+  return `${o.name}(${o.detail ?? ''})`;
+}
+
 /** Clé d'onglet d'une fonction ; `detail` (arguments PG, FUNCTION / PROCEDURE MySQL) distingue les surcharges. */
 export function functionKey(database, o) {
   return `fn:${database}:${o.schema ?? ''}:${o.name}(${o.detail ?? ''})`;

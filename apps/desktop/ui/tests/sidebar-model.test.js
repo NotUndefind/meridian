@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pickDatabase, groupObjects, functionKey } from '../js/sidebar-model.js';
+import { pickDatabase, groupObjects, functionKey, functionLabel } from '../js/sidebar-model.js';
 
 test('pickDatabase', () => {
   assert.equal(pickDatabase(['a', 'shop'], 'shop'), 'shop');
@@ -61,4 +61,12 @@ test('functionKey distingue les surcharges', () => {
     functionKey('db', { schema: 'public', name: 'f', detail: 't text' }));
   assert.equal(functionKey('db', { schema: null, name: 'p' }), 'fn:db::p()');
   assert.equal(functionKey('db', { schema: 'public', name: 'f', detail: 'i integer' }), 'fn:db:public:f(i integer)');
+});
+
+test('functionLabel : PG avec arguments, PG sans argument, MySQL FUNCTION / PROCEDURE, table', () => {
+  assert.equal(functionLabel({ kind: 'function', schema: 'public', name: 'f', detail: 'i integer' }), 'f(i integer)');
+  assert.equal(functionLabel({ kind: 'function', schema: 'public', name: 'f', detail: '' }), 'f()');
+  assert.equal(functionLabel({ kind: 'function', schema: null, name: 'my_fn', detail: 'FUNCTION' }), 'my_fn');
+  assert.equal(functionLabel({ kind: 'function', schema: null, name: 'p', detail: 'PROCEDURE' }), 'p');
+  assert.equal(functionLabel({ kind: 'table', schema: 'public', name: 't' }), 't');
 });

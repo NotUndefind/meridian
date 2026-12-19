@@ -29,7 +29,7 @@ import { createQueryTab } from './query-tab.js';
 import { createDdlTab } from './ddl-tab.js';
 import { createStructureView } from './structure-view.js';
 import { createStatusbar } from './statusbar.js';
-import { pickDatabase, functionKey } from '../sidebar-model.js';
+import { pickDatabase, functionKey, functionLabel } from '../sidebar-model.js';
 import { createErrorGate } from '../error-gate.js';
 
 /** Monte l'espace de travail dans `root`. onDisconnect() est appelé après la déconnexion. Renvoie { destroy }. */
@@ -45,7 +45,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   let queryCount = 0;
   let closing = false; // déconnexion en cours : plus aucune entrée n'est créée
 
-  const sidebar = createSidebar({ connection, onOpen: (o) => tabs.open({ key: o.key, title: o.name, kind: o.kind }), onDisconnect: disconnect, onSelectDatabase: (db) => loadObjects(db) });
+  const sidebar = createSidebar({ connection, onOpen: (o) => tabs.open({ key: o.key, title: functionLabel(o), kind: o.kind }), onDisconnect: disconnect, onSelectDatabase: (db) => loadObjects(db) });
   const tabBar = createTabBar({ onActivate: (key) => tabs.activate(key), onClose: (key) => closeTab(key), onNewQuery: () => openQuery() });
   const activeEntry = () => (tabs.active ? grids.get(tabs.active.key) : undefined);
   const statusbar = createStatusbar({
