@@ -1,8 +1,8 @@
 //! Lecture en flux d'une source d'export sur la connexion d'un canal.
 //!
-//! Table : `exec_iter` (protocole préparé, paramètres des filtres), projection de `page`
-//! avec un binaire en hexadécimal entier. Requête : `query_iter` (protocole texte, comme
-//! `run`). Les lignes sont lues une à une, au rythme de l'écriture du fichier.
+//! Table : `exec_iter` (protocole préparé, paramètres des filtres), chaque colonne lue
+//! telle quelle, binaire compris : octets bruts, sans la limite de `HEX()` (NULL au-delà de
+//! `max_allowed_packet / 2`). Requête : `query_iter` (protocole texte, comme `run`). Les lignes sont lues une à une, au rythme de l'écriture du fichier.
 
 use std::sync::atomic::Ordering;
 
@@ -12,8 +12,7 @@ use mysql_async::{Conn, QueryResult, Row};
 use tokio::sync::mpsc::Sender;
 
 use super::{
-    projected_row, projections, query_err, result_column, to_params, value, MyChannel, MySqlDriver,
-    QUERY_INTERRUPTED,
+    query_err, result_column, to_params, value, MyChannel, MySqlDriver, QUERY_INTERRUPTED,
 };
 use crate::driver::sink::ExportSink;
 use crate::error::{CoreError, Result};
@@ -39,21 +38,21 @@ pub(super) async fn stream(
             sort,
             filters,
         } => {
-            let (columns, binary) = driver
+            let (columns, _) = driver
                 .table_columns(conn, table)
                 .await
                 .map_err(|e| cancelled_or(channel, e))?;
-            let projected = projections(&columns, &binary, Projection::BytesFull);
+            let projected: Vec<_> = columns
+                .iter()
+                .map(|c| (c.name.clone(), Projection::Plain))
+                .collect();
             let built = select_all_projected(&MySql, table, sort, filters, &projected);
             stop_if_cancelled(channel)?;
             let result = conn
                 .exec_iter(built.sql.as_str(), to_params(&built.params))
                 .await
                 .map_err(export_err)?;
-            pump(driver, channel, result, columns, sink, |row| {
-                projected_row(row, &binary)
-            })
-            .await
+            pump(driver, channel, result, columns, sink, full_row).await
         }
         // `database` est déjà celle du canal (`USE` à l'ouverture).
         ExportSource::Query { sql, .. } => {
@@ -70,17 +69,19 @@ pub(super) async fn stream(
                 result.drop_result().await.map_err(export_err)?;
                 return Err(nothing_to_export());
             }
-            pump(driver, channel, result, columns, sink, |row| {
-                let columns = row.columns();
-                columns
-                    .iter()
-                    .zip(row.unwrap())
-                    .map(|(c, v)| value::convert(c, v, None))
-                    .collect()
-            })
-            .await
+            pump(driver, channel, result, columns, sink, full_row).await
         }
     }
+}
+
+/// Convertit une ligne comme `run`, mais une valeur binaire garde tous ses octets.
+fn full_row(row: Row) -> Vec<Value> {
+    let columns = row.columns();
+    columns
+        .iter()
+        .zip(row.unwrap())
+        .map(|(c, v)| value::convert(c, v, None))
+        .collect()
 }
 
 /// Envoie `columns`, puis chaque ligne du jeu de résultats converti par `convert`. En cas

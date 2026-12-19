@@ -1336,3 +1336,36 @@ async fn mysql_export_uses_channel_database() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_blob_beyond_hex_limit() {
+    // Au-delà de `max_allowed_packet / 2` (8 Mo sur MariaDB), `HEX()` renverrait NULL :
+    // l'export doit lire les octets bruts.
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS s6_huge; \
+             CREATE TABLE s6_huge (id INT PRIMARY KEY, b LONGBLOB); \
+             INSERT INTO s6_huge VALUES (1, REPEAT(x'ab', 9000000))",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let (columns, rows, _) = common::collect(
+            &d,
+            &export_channel("e-huge"),
+            &export_table("s6_huge", vec![]),
+        )
+        .await;
+        let b = columns.iter().position(|c| c.name == "b").unwrap();
+        match &rows[0][b] {
+            Value::Bytes { len, preview_hex } => {
+                assert_eq!(*len, 9_000_000, "{server}");
+                assert_eq!(preview_hex.len(), 2 * len, "{server}");
+                assert!(preview_hex.starts_with("abab"), "{server}");
+            }
+            v => panic!("{server} : attendu Bytes, obtenu {v:?}"),
+        }
+    }
+}

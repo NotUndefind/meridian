@@ -424,7 +424,7 @@ impl Driver for MySqlDriver {
     async fn page(&self, q: &PageQuery) -> Result<Page> {
         let mut conn = self.conn().await?;
         let (columns, binary) = self.table_columns(&mut conn, &q.table).await?;
-        let projected = projections(&columns, &binary, Projection::BytesPreview);
+        let projected = page_projections(&columns, &binary);
         let built = select_page_projected(&MySql, q, &projected);
         let rows: Vec<Row> = conn
             .exec_iter(built.sql.as_str(), to_params(&built.params))
@@ -437,7 +437,7 @@ impl Driver for MySqlDriver {
         let limit = q.limit as usize;
         let mut out = Vec::with_capacity(rows.len().min(limit + 1));
         for row in rows {
-            out.push(projected_row(row, &binary));
+            out.push(page_row(row, &binary)?);
         }
         let has_more = out.len() > limit;
         out.truncate(limit);
@@ -727,55 +727,61 @@ async fn read_enum_columns(conn: &mut Conn, t: &TableRef) -> Option<EnumColumns>
     )
 }
 
-/// Lecture de chaque colonne : telle quelle, ou `bytes` (aperçu ou valeur entière) si binaire.
-fn projections(
-    columns: &[Column],
-    binary: &[bool],
-    bytes: Projection,
-) -> Vec<(String, Projection)> {
+/// Lecture de chaque colonne par `page` : telle quelle, ou en aperçu (taille et premiers
+/// octets en hexadécimal) si binaire.
+fn page_projections(columns: &[Column], binary: &[bool]) -> Vec<(String, Projection)> {
     columns
         .iter()
         .zip(binary)
         .map(|(c, &bin)| {
-            let p = if bin { bytes } else { Projection::Plain };
+            let p = if bin {
+                Projection::BytesPreview
+            } else {
+                Projection::Plain
+            };
             (c.name.clone(), p)
         })
         .collect()
 }
 
-/// Convertit une ligne lue avec [`projections`] (colonnes `_m{i}`, `_m{i}_len`).
-fn projected_row(row: Row, binary: &[bool]) -> Vec<Value> {
+/// Convertit une ligne lue avec [`page_projections`] (colonnes `_m{i}`, `_m{i}_len`).
+fn page_row(row: Row, binary: &[bool]) -> Result<Vec<Value>> {
     let result_columns = row.columns();
     let mut it = result_columns.iter().zip(row.unwrap());
     let mut cells = Vec::with_capacity(binary.len());
     for &bin in binary {
         let cell = if bin {
-            // `_m{i}_len` puis `_m{i}` (hexadécimal).
+            // `_m{i}_len` puis `_m{i}` (aperçu hexadécimal).
             let len = it.next().map(|(_, v)| v);
             let hex = it.next().map(|(_, v)| v);
-            hex_cell(len, hex)
+            hex_cell(len, hex)?
         } else {
             it.next().map_or(Value::Null, |(c, v)| mysql_to_value(c, v))
         };
         cells.push(cell);
     }
-    cells
+    Ok(cells)
 }
 
-/// Cellule binaire à partir de sa taille (`OCTET_LENGTH`) et de son hexadécimal (aperçu ou entier).
-fn hex_cell(len: Option<mysql_async::Value>, hex: Option<mysql_async::Value>) -> Value {
+/// Cellule binaire à partir de sa taille (`OCTET_LENGTH`) et de son aperçu hexadécimal.
+/// Taille connue mais hexadécimal NULL (refusé par le serveur) : erreur, jamais un aperçu vide.
+fn hex_cell(len: Option<mysql_async::Value>, hex: Option<mysql_async::Value>) -> Result<Value> {
     use mysql_async::Value as My;
     let len = match len {
         Some(My::Int(n)) => usize::try_from(n).unwrap_or(0),
         Some(My::UInt(n)) => usize::try_from(n).unwrap_or(usize::MAX),
         Some(My::Bytes(b)) => String::from_utf8_lossy(&b).parse().unwrap_or(0),
-        _ => return Value::Null,
+        _ => return Ok(Value::Null),
     };
     let preview_hex = match hex {
         Some(My::Bytes(b)) => String::from_utf8_lossy(&b).into_owned(),
-        _ => String::new(),
+        _ => {
+            return Err(CoreError::Query(format!(
+                "Valeur binaire de {len} octets illisible : le serveur n'a pas renvoyé son hexadécimal."
+            )))
+        }
     };
-    Value::Bytes { len, preview_hex }
+    Ok(Value::Bytes { len, preview_hex })
 }
 
 #[cfg(test)]
@@ -965,13 +971,21 @@ mod tests {
     fn hex_cell_reads_length_and_hex() {
         use mysql_async::Value as My;
         assert_eq!(
-            hex_cell(Some(My::Int(2)), Some(My::Bytes(b"00ff".to_vec()))),
+            hex_cell(Some(My::Int(2)), Some(My::Bytes(b"00ff".to_vec()))).unwrap(),
             Value::Bytes {
                 len: 2,
                 preview_hex: "00ff".into()
             }
         );
-        assert_eq!(hex_cell(Some(My::NULL), Some(My::NULL)), Value::Null);
+        assert_eq!(
+            hex_cell(Some(My::NULL), Some(My::NULL)).unwrap(),
+            Value::Null
+        );
+        // `HEX()` trop grand : NULL côté serveur, jamais un aperçu vide.
+        assert!(matches!(
+            hex_cell(Some(My::Int(9_000_000)), Some(My::NULL)),
+            Err(CoreError::Query(_))
+        ));
     }
 
     #[test]
