@@ -159,6 +159,10 @@ html.is-browser .topbar { padding-left: 14px; }
   background: var(--toast-bg); color: var(--toast-ink); font-size: 12.5px; box-shadow: var(--shadow-md);
   animation: toast-in var(--t-med) var(--ease);
 }
+.toast-text { min-width: 0; overflow-wrap: anywhere; }
+.toast-action { pointer-events: auto; margin-left: 4px; flex: none; }
+.field-check { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm, 13px); }
+.field-check[hidden] { display: none; }
 .toast::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .5; flex: none; }
 .toast--green::before { background: #5CC183; opacity: 1; }
 .toast--red::before { background: #F06C60; opacity: 1; }

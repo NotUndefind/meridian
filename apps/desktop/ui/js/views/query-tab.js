@@ -5,6 +5,8 @@ import { api } from '../api.js';
 import { h, toast, button } from '../ui.js';
 import { createSqlEditor } from '../sql-editor.js';
 import { runSource, statementsToRun, runStatements, progressText } from '../query-run.js';
+import { startExport } from './export-sheet.js';
+import { queryExportSource } from '../export-model.js';
 import { createResultPanel } from './result-panel.js';
 
 /** Renvoie l'entrée d'onglet { kind: 'query', draft: null, saving: false, el, running, text(),
@@ -15,7 +17,12 @@ export function createQueryTab({ sessionId, engine, channel, onError }) {
   let destroyed = false;
 
   const editor = createSqlEditor({ engine, onRun: () => run('current'), onRunAll: () => run('all') });
-  const panel = createResultPanel({ onError });
+  const panel = createResultPanel({
+    onError,
+    onExport: (sql, label) => startExport({
+      sessionId, name: label, source: queryExportSource(channel.database ?? null, sql),
+    }),
+  });
   const runButton = button('Exécuter ⌘↵', { size: 'sm', variant: 'primary', onClick: () => run('current'), attrs: { title: 'Exécuter l\'instruction courante ou la sélection (⌘↵)' } });
   const runAllButton = button('Tout exécuter ⇧⌘↵', { size: 'sm', onClick: () => run('all'), attrs: { title: 'Exécuter toutes les instructions (⇧⌘↵)' } });
   const stopButton = button('Arrêter', { size: 'sm', variant: 'danger', onClick: () => cancel(), attrs: { hidden: true } });

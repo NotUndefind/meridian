@@ -28,6 +28,8 @@ import { confirmDiscard, confirmCloseQuery, confirmDisconnect } from './confirm-
 import { createQueryTab } from './query-tab.js';
 import { createDdlTab } from './ddl-tab.js';
 import { createStructureView } from './structure-view.js';
+import { startExport } from './export-sheet.js';
+import { tableExportSource } from '../export-model.js';
 import { createStatusbar } from './statusbar.js';
 import { pickDatabase, functionKey, functionLabel } from '../sidebar-model.js';
 import { createErrorGate } from '../error-gate.js';
@@ -198,7 +200,13 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       type: 'button', class: 'seg-btn', role: 'radio', 'aria-checked': String(mode === 'data'),
       title: `${label} (⌘${mode === 'data' ? 1 : 2})`, onClick: () => setMode(entry, mode),
     }, label));
-    const dataTools = [addButton, filterButton]; // masqués en mode Structure
+    const exportButton = button('Exporter…', {
+      size: 'sm', attrs: { title: 'Exporter la table avec le tri et les filtres appliqués' },
+      onClick: () => startExport({
+        sessionId, name: table.name, source: tableExportSource(table, model.sort, model.filters, model.columns),
+      }),
+    });
+    const dataTools = [addButton, filterButton, exportButton]; // masqués en mode Structure
     const dataToolsRight = [inspectorButton];
     const filterWrap = h('div', null, entry.filterBar.el);
     const dataBody = h('div', { class: 'ws-tab-body' }, entry.grid.el, entry.inspector.el);
