@@ -611,6 +611,33 @@ async fn sqlite_structure_columns() {
 }
 
 #[tokio::test]
+async fn sqlite_structure_primary_key_nullability() {
+    let (_dir, drv) = fixture(
+        "CREATE TABLE alias (id integer primary key, v TEXT);
+         CREATE TABLE text_pk (code TEXT PRIMARY KEY);
+         CREATE TABLE no_rowid (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;",
+    );
+    let nullable = |t: &'static str| {
+        let d = &drv;
+        async move {
+            d.structure(&table(t))
+                .await
+                .unwrap()
+                .columns
+                .iter()
+                .map(|c| c.nullable)
+                .collect::<Vec<_>>()
+        }
+    };
+    // INTEGER PRIMARY KEY = alias du rowid : jamais NULL, même sans NOT NULL écrit.
+    assert_eq!(nullable("alias").await, [false, true]);
+    // Une autre clé primaire d'une table rowid accepte NULL (bizarrerie historique de SQLite).
+    assert_eq!(nullable("text_pk").await, [true]);
+    // WITHOUT ROWID : les colonnes de la clé primaire sont NOT NULL.
+    assert_eq!(nullable("no_rowid").await, [false, true]);
+}
+
+#[tokio::test]
 async fn sqlite_structure_indexes_and_partial() {
     let (_dir, drv) = fixture(STRUCT_SCHEMA);
     let s = drv.structure(&table("child")).await.unwrap();

@@ -166,6 +166,18 @@ fn pragma_rows<T>(
     Ok(rows)
 }
 
+/// Vrai si le `CREATE TABLE` se termine par l'option `WITHOUT ROWID` (après la dernière parenthèse).
+fn is_without_rowid(table_sql: &str) -> bool {
+    let tail = table_sql
+        .rsplit(')')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    tail.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "ROWID")
+        && tail.contains("WITHOUT")
+}
+
 fn read_structure(conn: &Connection, t: &TableRef) -> Result<TableStructure> {
     let schema = t.schema.clone().unwrap_or_else(|| "main".into());
     let qs = Sqlite.quote_ident(&schema);
@@ -203,13 +215,20 @@ fn read_structure(conn: &Connection, t: &TableRef) -> Result<TableStructure> {
         ))
     })?;
     let defs = column_defs(&table_sql);
+    // SQLite n'écrit pas NOT NULL pour ces clés primaires, mais elles refusent NULL :
+    // l'alias du rowid (unique colonne de clé, de type INTEGER) et toute clé d'une table WITHOUT ROWID.
+    let pk_count = raw.iter().filter(|c| c.4 > 0).count();
+    let without_rowid = is_without_rowid(&table_sql);
+    let pk_not_null = |ty: &str, pk: i64| {
+        pk > 0 && (without_rowid || (pk_count == 1 && ty.eq_ignore_ascii_case("INTEGER")))
+    };
     let columns: Vec<ColumnInfo> = raw
         .iter()
         .filter(|c| c.5 != 1)
         .map(|(name, ty, notnull, default, pk, hidden)| ColumnInfo {
             name: name.clone(),
             type_name: ty.clone(),
-            nullable: !notnull,
+            nullable: !notnull && !pk_not_null(ty, *pk),
             default: default.clone(),
             primary_key: *pk > 0,
             generated: if *hidden == 2 || *hidden == 3 {
