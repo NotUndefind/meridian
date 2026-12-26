@@ -1,10 +1,22 @@
 // Petits utilitaires DOM partagés : h(), boutons, feuilles, toasts (repris de constellation).
 // Pas d'innerHTML : tout texte passe par des nœuds texte (noms de connexions = données utilisateur).
 
-/** h('div', { class: 'x', onClick }, 'texte', enfant) */
+const NON_TEXT_INPUTS = new Set(['checkbox', 'radio', 'file', 'range', 'color', 'button', 'submit', 'reset', 'hidden', 'image']);
+
+/** Attributs par défaut d'un champ de texte : sans eux, macOS met une majuscule au premier mot
+ *  (« app » devient « App ») et corrige les noms d'utilisateur, de base ou les valeurs de filtre. */
+export function textFieldDefaults(tag, props = {}) {
+  const isText = tag === 'textarea' || (tag === 'input' && !NON_TEXT_INPUTS.has(props.type ?? 'text'));
+  return isText ? { autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false' } : {};
+}
+
+/** h('div', { class: 'x', onClick }, 'texte', enfant) — `false` ou null retire l'attribut,
+ *  sauf spellcheck: false, qui doit s'écrire spellcheck="false" pour couper la vérification. */
 export function h(tag, props, ...kids) {
   const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props || {})) {
+  const all = { ...textFieldDefaults(tag, props || {}), ...props };
+  if (all.spellcheck === false) all.spellcheck = 'false';
+  for (const [k, v] of Object.entries(all)) {
     if (v == null || v === false) continue;
     if (k === 'class') el.className = v;
     else if (k === 'dataset') Object.assign(el.dataset, v);
