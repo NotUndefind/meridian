@@ -1272,6 +1272,42 @@ async fn pg_export_query_source_full_bytea() {
 
 #[tokio::test]
 #[ignore = "docker"]
+async fn pg_export_query_refuses_writes() {
+    // L'export relance l'instruction : un DELETE … RETURNING effacerait une seconde fois.
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(
+        "DROP TABLE IF EXISTS s6_ro; CREATE TABLE s6_ro (id int); \
+         INSERT INTO s6_ro SELECT generate_series(1, 10)",
+    )
+    .await;
+    let d = driver().await;
+    let ch = export_channel("e-ro");
+    for sql in [
+        "DELETE FROM s6_ro WHERE id <= 5 RETURNING id",
+        "WITH gone AS (DELETE FROM s6_ro RETURNING id) SELECT * FROM gone",
+        "INSERT INTO s6_ro VALUES (99) RETURNING id",
+    ] {
+        // Récepteur gardé : `Columns` part avant l'exécution.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let err = d.export(&ch, &export_query(sql), tx).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Query(m) if m.contains("seules les lectures")),
+            "{sql} : {err:?}"
+        );
+    }
+    // Rien n'a changé, et le canal sert encore (transaction refermée).
+    let (_, rows, _) = common::collect(
+        &d,
+        &ch,
+        &export_query("SELECT count(*)::int, max(id) FROM s6_ro"),
+    )
+    .await;
+    assert_eq!(rows, [vec![Value::Int(10), Value::Int(10)]]);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
 async fn pg_export_dates_edge_values() {
     let _g = BACKENDS.read().await;
     let _s = S6.lock().await;

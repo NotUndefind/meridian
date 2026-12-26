@@ -4,20 +4,23 @@
 //! en texte et un `bytea` en hexadécimal entier. Requête : `prepare` donne les colonnes, puis
 //! `simple_query_raw` la lit au format texte, comme `run` : `query_raw` renverrait le format
 //! binaire de chaque type, que la conversion de `run` ne lit pas. Les deux flux sont lus ligne
-//! à ligne, au rythme de l'écriture du fichier (pas de curseur `DECLARE`, qui imposerait une
-//! transaction).
+//! à ligne, au rythme de l'écriture du fichier (pas de curseur `DECLARE`). Une requête est lue
+//! dans une transaction `READ ONLY`, refermée par `ROLLBACK` : l'export la relance, et un
+//! `DELETE … RETURNING` ne doit pas modifier la base une seconde fois.
 
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 
 use futures_util::{pin_mut, Stream, StreamExt};
 use tokio::sync::mpsc::Sender;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use super::{
     as_sql, projected_row, projections, result_column, result_row, run_err, table_columns,
     text_params, PgChannel, PostgresDriver,
 };
+use crate::driver::export_writes_refused;
 use crate::driver::sink::ExportSink;
 use crate::error::{CoreError, Result};
 use crate::model::{ExportBatch, ExportSource, Value};
@@ -76,13 +79,26 @@ pub(super) async fn stream(
                 .collect();
             sink.columns(columns).await?;
             stop_if_cancelled(channel)?;
-            let messages = client.simple_query_raw(sql).await.map_err(run_err)?;
-            pin_mut!(messages);
-            pump(driver, channel, messages, sink, |msg| match msg {
-                SimpleQueryMessage::Row(row) => result_row(&row, &types, None).map(Some),
-                _ => Ok(None),
-            })
-            .await
+            client
+                .batch_execute("BEGIN READ ONLY")
+                .await
+                .map_err(run_err)?;
+            let outcome = async {
+                let messages = client.simple_query_raw(sql).await.map_err(export_err)?;
+                pin_mut!(messages);
+                pump(driver, channel, messages, sink, |msg| match msg {
+                    SimpleQueryMessage::Row(row) => result_row(&row, &types, None).map(Some),
+                    _ => Ok(None),
+                })
+                .await
+            }
+            .await;
+            // Toujours refermée, même après une erreur ou une annulation.
+            let closed = client.batch_execute("ROLLBACK").await.map_err(run_err);
+            match (outcome, closed) {
+                (Ok(n), Ok(())) => Ok(n),
+                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+            }
         }
     }
 }
@@ -118,7 +134,7 @@ where
                 }
                 Some(Err(e)) => {
                     finished = true;
-                    return Err(run_err(e));
+                    return Err(export_err(e));
                 }
                 Some(Ok(item)) => {
                     if let Some(row) = convert(item)? {
@@ -139,6 +155,16 @@ where
             }
             Err(e)
         }
+    }
+}
+
+/// Comme `run_err`, mais une écriture refusée par la transaction `READ ONLY` donne le
+/// message de l'export.
+fn export_err(e: tokio_postgres::Error) -> CoreError {
+    if e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) {
+        export_writes_refused()
+    } else {
+        run_err(e)
     }
 }
 

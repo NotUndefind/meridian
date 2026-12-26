@@ -1339,6 +1339,49 @@ async fn mysql_export_uses_channel_database() {
 
 #[tokio::test]
 #[ignore = "docker"]
+async fn mysql_export_query_refuses_writes() {
+    // L'export relance l'instruction : un DELETE … RETURNING (MariaDB) ne doit rien effacer.
+    // Préparé, il n'annonce pas de colonnes : refusé avant d'être exécuté (« rien à
+    // exporter ») ; la transaction READ ONLY couvre le reste. MySQL n'a pas de DML qui
+    // renvoie des lignes : seule la relecture compte.
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS s6_ro; CREATE TABLE s6_ro (id INT); \
+             INSERT INTO s6_ro VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let ch = export_channel("e-ro");
+        if server == "mariadb" {
+            for sql in [
+                "DELETE FROM s6_ro WHERE id <= 5 RETURNING id",
+                "INSERT INTO s6_ro VALUES (99) RETURNING id",
+            ] {
+                // Récepteur gardé : `Columns` part avant l'exécution.
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let err = d.export(&ch, &export_query(sql), tx).await.unwrap_err();
+                assert!(
+                    matches!(&err, CoreError::Query(m)
+                        if m.contains("seules les lectures") || m.contains("rien à exporter")),
+                    "{server} : {sql} : {err:?}"
+                );
+            }
+        }
+        // Rien n'a changé, et le canal sert encore (transaction refermée).
+        let (_, rows, _) = common::collect(
+            &d,
+            &ch,
+            &export_query("SELECT CAST(COUNT(*) AS SIGNED), MAX(id) FROM s6_ro"),
+        )
+        .await;
+        assert_eq!(rows, [vec![Value::Int(10), Value::Int(10)]], "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
 async fn mysql_export_blob_beyond_hex_limit() {
     // Au-delà de `max_allowed_packet / 2` (8 Mo sur MariaDB), `HEX()` renverrait NULL :
     // l'export doit lire les octets bruts.

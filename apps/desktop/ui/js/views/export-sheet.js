@@ -29,7 +29,7 @@ function askOptions({ rerun }) {
         h('span', { class: 'field-label', id: 'export-format-label' }, 'Format'),
         h('div', { class: 'segmented', role: 'radiogroup', 'aria-labelledby': 'export-format-label' }, buttons)),
       bomRow,
-      rerun && h('p', { class: 'field-hint' }, 'L\'instruction est relancée sur une nouvelle connexion.'),
+      rerun && h('p', { class: 'field-hint' }, 'L\'instruction est relancée sur une nouvelle connexion, en lecture seule.'),
       h('div', { class: 'sheet-actions' },
         button('Annuler', { onClick: () => close(null) }),
         button('Exporter…', {

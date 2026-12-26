@@ -928,6 +928,34 @@ async fn sqlite_export_query_without_rows_is_error() {
 }
 
 #[tokio::test]
+async fn sqlite_export_query_refuses_writes() {
+    // L'export relance l'instruction : un DELETE … RETURNING effacerait une seconde fois.
+    let (_dir, drv) = export_fixture();
+    for sql in [
+        "DELETE FROM ex WHERE id <= 5 RETURNING id",
+        "UPDATE ex SET t = 'x' WHERE id = 6 RETURNING id",
+    ] {
+        let src = ExportSource::Query {
+            database: None,
+            sql: sql.into(),
+        };
+        let (res, got) = collect_export(&drv, &src).await;
+        assert!(
+            matches!(&res, Err(CoreError::Query(m)) if m.contains("seules les lectures")),
+            "{sql} : {res:?}"
+        );
+        assert!(got.is_empty(), "{sql}");
+    }
+    let src = ExportSource::Query {
+        database: None,
+        sql: "SELECT count(*), sum(t = 'x') FROM ex".into(),
+    };
+    let (res, got) = collect_export(&drv, &src).await;
+    res.unwrap();
+    assert_eq!(export_rows(&got), [vec![Value::Int(1203), Value::Int(0)]]);
+}
+
+#[tokio::test]
 async fn sqlite_export_receiver_dropped_is_cancelled() {
     let (_dir, drv) = export_fixture();
     let (tx, mut rx) = tokio::sync::mpsc::channel(EXPORT_CHANNEL_CAPACITY);

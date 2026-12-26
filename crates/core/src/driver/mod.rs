@@ -19,6 +19,15 @@ use crate::model::{
 };
 use crate::sql::Dialect;
 
+/// Export d'une requête qui modifierait la base. L'export relance l'instruction : un
+/// `DELETE … RETURNING` effacerait une seconde fois.
+pub(crate) fn export_writes_refused() -> CoreError {
+    CoreError::Query(
+        "L'export relance l'instruction : seules les lectures sont acceptées (SELECT, WITH…)."
+            .into(),
+    )
+}
+
 /// Lignes au plus par message `ExportBatch::Rows`.
 pub const EXPORT_BATCH_ROWS: usize = 500;
 /// Lots au plus en attente entre `Driver::export` et l'écriture du fichier.

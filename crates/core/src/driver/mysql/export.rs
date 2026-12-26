@@ -2,7 +2,10 @@
 //!
 //! Table : `exec_iter` (protocole préparé, paramètres des filtres), chaque colonne lue
 //! telle quelle, binaire compris : octets bruts, sans la limite de `HEX()` (NULL au-delà de
-//! `max_allowed_packet / 2`). Requête : `query_iter` (protocole texte, comme `run`). Les lignes sont lues une à une, au rythme de l'écriture du fichier.
+//! `max_allowed_packet / 2`). Requête : `query_iter` (protocole texte, comme `run`), dans une
+//! transaction `READ ONLY` refermée par `ROLLBACK` : l'export la relance, et un
+//! `DELETE … RETURNING` (MariaDB) ne doit pas modifier la base une seconde fois. Les lignes
+//! sont lues une à une, au rythme de l'écriture du fichier.
 
 use std::sync::atomic::Ordering;
 
@@ -14,6 +17,7 @@ use tokio::sync::mpsc::Sender;
 use super::{
     query_err, result_column, to_params, value, MyChannel, MySqlDriver, QUERY_INTERRUPTED,
 };
+use crate::driver::export_writes_refused;
 use crate::driver::sink::ExportSink;
 use crate::error::{CoreError, Result};
 use crate::model::{Column, ExportBatch, ExportSource, Value};
@@ -21,6 +25,8 @@ use crate::sql::{select_all_projected, MySql, Projection};
 
 /// `ER_UNSUPPORTED_PS` : instruction refusée par le protocole préparé.
 const UNSUPPORTED_PS: u16 = 1295;
+/// `ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION` : écriture dans une transaction `READ ONLY`.
+const READ_ONLY_TRANSACTION: u16 = 1792;
 
 /// Envoie `Columns` puis les lignes de `src` par lots. Le verrou de la connexion du
 /// canal est tenu par l'appelant pendant tout l'export.
@@ -60,18 +66,39 @@ pub(super) async fn stream(
                 .await
                 .map_err(|e| cancelled_or(channel, e))?;
             stop_if_cancelled(channel)?;
-            let result = conn.query_iter(sql.as_str()).await.map_err(export_err)?;
-            let columns: Vec<Column> = result
-                .columns()
-                .map(|c| c.iter().map(result_column).collect())
-                .unwrap_or_default();
-            if columns.is_empty() {
-                result.drop_result().await.map_err(export_err)?;
-                return Err(nothing_to_export());
+            conn.query_drop("START TRANSACTION READ ONLY")
+                .await
+                .map_err(export_err)?;
+            let outcome = read_query(driver, channel, conn, sql, sink).await;
+            // Toujours refermée, même après une erreur ou une annulation (`KILL QUERY`
+            // n'interrompt que l'instruction).
+            let closed = conn.query_drop("ROLLBACK").await.map_err(export_err);
+            match (outcome, closed) {
+                (Ok(n), Ok(())) => Ok(n),
+                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
             }
-            pump(driver, channel, result, columns, sink, full_row).await
         }
     }
+}
+
+/// Exécute `sql` et envoie son résultat ; la transaction est ouverte par l'appelant.
+async fn read_query(
+    driver: &MySqlDriver,
+    channel: &MyChannel,
+    conn: &mut Conn,
+    sql: &str,
+    sink: ExportSink,
+) -> Result<u64> {
+    let result = conn.query_iter(sql).await.map_err(export_err)?;
+    let columns: Vec<Column> = result
+        .columns()
+        .map(|c| c.iter().map(result_column).collect())
+        .unwrap_or_default();
+    if columns.is_empty() {
+        result.drop_result().await.map_err(export_err)?;
+        return Err(nothing_to_export());
+    }
+    pump(driver, channel, result, columns, sink, full_row).await
 }
 
 /// Convertit une ligne comme `run`, mais une valeur binaire garde tous ses octets.
@@ -163,10 +190,12 @@ fn nothing_to_export() -> CoreError {
     CoreError::Query("Cette instruction ne renvoie pas de lignes : rien à exporter.".into())
 }
 
-/// Comme [`query_err`], mais une instruction interrompue devient `CoreError::Cancelled`.
+/// Comme [`query_err`], mais une instruction interrompue devient `CoreError::Cancelled` et
+/// une écriture refusée par la transaction `READ ONLY` donne le message de l'export.
 fn export_err(e: mysql_async::Error) -> CoreError {
     match e {
         mysql_async::Error::Server(s) if s.code == QUERY_INTERRUPTED => CoreError::Cancelled,
+        mysql_async::Error::Server(s) if s.code == READ_ONLY_TRANSACTION => export_writes_refused(),
         e => query_err(e),
     }
 }
