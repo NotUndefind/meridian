@@ -12,6 +12,16 @@ export function sqlDialect(engine) {
   return SQLite;
 }
 
+/** Couleurs de l'éditeur, en jetons CSS de l'app (clair et sombre). Passer par un thème CodeMirror :
+ *  les règles de app.css perdent face au thème de base de CodeMirror, plus spécifique (marge blanche en sombre). */
+export const editorThemeSpec = {
+  '.cm-gutters': { backgroundColor: 'var(--paper)', color: 'var(--ink-3)', border: '0', borderRight: '.5px solid var(--line)' },
+  '.cm-activeLine': { backgroundColor: 'var(--accent-softer)' },
+  '.cm-activeLineGutter': { backgroundColor: 'var(--accent-soft)', color: 'var(--ink-2)' },
+  '.cm-selectionBackground': { backgroundColor: 'var(--accent-soft)' },
+  '&.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--accent-soft)' },
+};
+
 /** Renvoie { el, text(), selection(), focus(), destroy() }.
  *  selection() → { from, to } en unités UTF-16 (from === to : simple curseur).
  *  Raccourcis prioritaires : Mod-Enter → onRun(), Shift-Mod-Enter → onRunAll(). */
@@ -23,6 +33,7 @@ export function createSqlEditor({ engine, onRun, onRunAll }) {
     state: EditorState.create({
       doc: '',
       extensions: [
+        EditorView.theme(editorThemeSpec),
         lineNumbers(),
         highlightActiveLine(),
         drawSelection(),

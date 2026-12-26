@@ -19,3 +19,14 @@ test('sqlDialect choisit le dialecte selon le moteur', () => {
   assert.equal(sqlDialect('mysql'), cm.MySQL);
   assert.equal(sqlDialect('sqlite'), cm.SQLite);
 });
+
+test('le thème de l’éditeur remplace les couleurs claires de CodeMirror par les jetons de l’app', async () => {
+  const { editorThemeSpec } = await import('../js/sql-editor.js');
+  for (const sel of ['.cm-gutters', '.cm-activeLine', '.cm-activeLineGutter', '.cm-selectionBackground']) {
+    const rule = editorThemeSpec[sel] ?? editorThemeSpec[`&.cm-focused ${sel}`];
+    assert.ok(rule, sel);
+    assert.match(JSON.stringify(rule), /var\(--/, `${sel} doit utiliser une variable CSS`);
+  }
+  // Le thème s'instancie avec CodeMirror.
+  assert.ok(cm.EditorView.theme(editorThemeSpec));
+});
