@@ -56,3 +56,25 @@ export function toast(message, tone = 'neutral') {
   box.append(t);
   setTimeout(() => { t.classList.add('is-leaving'); setTimeout(() => t.remove(), 250); }, 3200);
 }
+
+/** Toast qui reste jusqu'à finish()/close() : texte mis à jour, un bouton d'action facultatif. */
+export function persistentToast(message, { actionLabel, onAction, tone = 'neutral' } = {}) {
+  const box = document.getElementById('toasts');
+  const text = h('span', { class: 'toast-text' }, message);
+  const action = actionLabel ? button(actionLabel, { size: 'sm', onClick: () => onAction?.() }) : null;
+  if (action) action.classList.add('toast-action');
+  const t = h('div', { class: `toast toast--${tone}`, role: 'status' }, text, action);
+  box.append(t);
+  const close = () => { t.classList.add('is-leaving'); setTimeout(() => t.remove(), 250); };
+  return {
+    update(next) { text.textContent = next; },
+    close,
+    /** Remplace le contenu par un message final, retiré après quelques secondes. */
+    finish(next, nextTone = 'neutral') {
+      text.textContent = next;
+      action?.remove();
+      t.className = `toast toast--${nextTone}`;
+      setTimeout(close, 3200);
+    },
+  };
+}

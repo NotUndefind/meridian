@@ -1,12 +1,15 @@
 //! Commandes appelées par l'interface : simples délégations vers `AppState`.
 
+use meridian_core::export::ExportOptions;
 use meridian_core::model::{
-    Change, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount, SchemaObjects, TableRef,
+    Change, ExportSource, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount,
+    SchemaObjects, TableRef, TableStructure,
 };
+use meridian_core::settings::Settings;
 use meridian_core::sql::StatementSpan;
 use meridian_core::store::{ConnectionConfig, Engine, Group};
 use meridian_core::url::ParsedUrl;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{AppState, CommandError};
 
@@ -62,6 +65,16 @@ pub fn connection_url(state: State<AppState>, id: String, with_password: bool) -
 #[tauri::command]
 pub fn delete_connection(state: State<AppState>, id: String) -> Res<()> {
     state.delete_connection(&id)
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<AppState>) -> Settings {
+    state.get_settings()
+}
+
+#[tauri::command]
+pub fn save_settings(state: State<AppState>, settings: Settings) -> Res<Settings> {
+    state.save_settings(settings)
 }
 
 #[tauri::command]
@@ -181,4 +194,61 @@ pub async fn close_query_channel(
 ) -> Res<()> {
     state.close_query_channel(&session_id, &channel_id).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_structure(
+    state: State<'_, AppState>,
+    session_id: String,
+    table: TableRef,
+) -> Res<TableStructure> {
+    state.get_structure(&session_id, table).await
+}
+
+#[tauri::command]
+pub async fn function_ddl(
+    state: State<'_, AppState>,
+    session_id: String,
+    function: TableRef,
+    detail: Option<String>,
+) -> Res<String> {
+    state.function_ddl(&session_id, function, detail).await
+}
+
+/// Attend la fin de l'export ; émet `export-progress` { exportId, rows }.
+#[tauri::command]
+pub async fn export_data(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    export_id: String,
+    source: ExportSource,
+    options: ExportOptions,
+    path: String,
+) -> Res<u64> {
+    let id = export_id.clone();
+    state
+        .export_data(
+            &session_id,
+            &export_id,
+            source,
+            options,
+            path.into(),
+            move |rows| {
+                let _ = app.emit(
+                    "export-progress",
+                    serde_json::json!({ "exportId": id, "rows": rows }),
+                );
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn cancel_export(
+    state: State<'_, AppState>,
+    session_id: String,
+    export_id: String,
+) -> Res<()> {
+    state.cancel_export(&session_id, &export_id).await
 }

@@ -60,6 +60,70 @@ pub enum ObjectKind {
 pub struct DbObject {
     pub name: String,
     pub kind: ObjectKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnInfo {
+    pub name: String,
+    /// Type complet : `varchar(50)`, `numeric(40,10)`, `mood`, `text[]`.
+    pub type_name: String,
+    pub nullable: bool,
+    /// Expression SQL telle que le moteur la donne.
+    pub default: Option<String>,
+    pub primary_key: bool,
+    /// Expression d'une colonne générée / identity.
+    pub generated: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexInfo {
+    pub name: String,
+    /// Colonnes ou expressions, dans l'ordre.
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub primary: bool,
+    /// Index partiel (`WHERE …`).
+    pub predicate: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForeignKeyInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_table: TableRef,
+    pub ref_columns: Vec<String>,
+    /// `NO ACTION`, `CASCADE`, `SET NULL`, `SET DEFAULT` ou `RESTRICT`.
+    pub on_update: String,
+    pub on_delete: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    PrimaryKey,
+    Unique,
+    Check,
+    Exclusion,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConstraintInfo {
+    pub name: String,
+    pub kind: ConstraintKind,
+    pub definition: String,
+}
+
+/// Structure d'une table ou d'une vue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableStructure {
+    pub columns: Vec<ColumnInfo>,
+    pub indexes: Vec<IndexInfo>,
+    pub foreign_keys: Vec<ForeignKeyInfo>,
+    pub constraints: Vec<ConstraintInfo>,
+    /// Instruction de création, prête à copier.
+    pub ddl: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,6 +224,32 @@ pub struct Filter {
     pub to: String,
 }
 
+/// Ce qu'exporte `Driver::export`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExportSource {
+    /// Table ou vue entière, avec tri et filtres (pas de pagination).
+    Table {
+        table: TableRef,
+        #[serde(default)]
+        sort: Vec<Sort>,
+        #[serde(default)]
+        filters: Vec<Filter>,
+    },
+    /// Une instruction SQL qui renvoie des lignes, relancée sans limite.
+    Query {
+        database: Option<String>,
+        sql: String,
+    },
+}
+
+/// Message envoyé par `Driver::export` : `Columns` d'abord, puis des lots de lignes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExportBatch {
+    Columns(Vec<Column>),
+    Rows(Vec<Vec<Value>>),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageQuery {
     pub table: TableRef,
@@ -205,6 +295,27 @@ pub enum Change {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn db_object_detail_is_omitted_when_none() {
+        let o = DbObject {
+            name: "t".into(),
+            kind: ObjectKind::Table,
+            detail: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&o).unwrap(),
+            json!({"name":"t","kind":"table"})
+        );
+    }
+
+    #[test]
+    fn constraint_kind_is_snake_case() {
+        assert_eq!(
+            serde_json::to_value(ConstraintKind::PrimaryKey).unwrap(),
+            json!("primary_key")
+        );
+    }
 
     #[test]
     fn int_serializes_as_string() {

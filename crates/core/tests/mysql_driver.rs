@@ -6,11 +6,14 @@ use meridian_core::driver::mysql::MySqlDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, QueryChannel,
-    RowCount, Sort, TableRef, Value,
+    Assign, Change, ColumnKind, ExportSource, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
+    QueryChannel, RowCount, Sort, TableRef, Value,
 };
 use meridian_core::store::{ConnectionConfig, SslMode};
 use serde_json::json;
+
+/// Les tests de structure recréent les mêmes tables `s6_*` : un seul à la fois.
+static S6: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 type Server = (&'static str, ConnectionConfig, Option<String>);
 
@@ -57,8 +60,13 @@ async fn objects_lists_tables_then_views() {
         let list: Vec<_> = objs[0]
             .objects
             .iter()
-            // Les tables `edit_*` et `q_*` sont créées par les tests d'écriture.
-            .filter(|o| !o.name.starts_with("edit_") && !o.name.starts_with("q_"))
+            // Les tables `edit_*`, `q_*` et `s6_*` sont créées par les autres tests.
+            .filter(|o| {
+                o.kind != ObjectKind::Function
+                    && !o.name.starts_with("edit_")
+                    && !o.name.starts_with("q_")
+                    && !o.name.starts_with("s6_")
+            })
             .map(|o| (o.name.as_str(), o.kind))
             .collect();
         assert_eq!(
@@ -855,5 +863,552 @@ async fn mysql_dropped_channel_connection_is_reopened() {
             Value::Int(1),
             "{server}"
         );
+    }
+}
+
+const S6_SETUP: &str = "DROP TABLE IF EXISTS s6_child; DROP TABLE IF EXISTS s6_parent; \
+    CREATE TABLE s6_parent (id INT AUTO_INCREMENT PRIMARY KEY, code VARCHAR(20) UNIQUE); \
+    CREATE TABLE s6_child (a INT, b INT, total INT AS (a + b) STORED, pid INT, \
+    note VARCHAR(20) NOT NULL DEFAULT 'x', PRIMARY KEY (a, b), CONSTRAINT s6_pos CHECK (a >= 0), \
+    CONSTRAINT s6_fk FOREIGN KEY (pid) REFERENCES s6_parent(id) ON DELETE CASCADE, \
+    KEY s6_note (note(10)))";
+
+fn s6(name: &str) -> TableRef {
+    edit_table(name)
+}
+
+async fn s6_structure(
+    server: &str,
+    cfg: &ConnectionConfig,
+    pw: &Option<String>,
+    name: &str,
+) -> meridian_core::model::TableStructure {
+    common::mysql_batch((cfg.clone(), pw.clone()), S6_SETUP).await;
+    driver(cfg, pw)
+        .await
+        .structure(&s6(name))
+        .await
+        .unwrap_or_else(|e| panic!("{server} : {e:?}"))
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_columns() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let tr = driver(&cfg, &pw).await.structure(&tricky()).await.unwrap();
+        let ty = |n: &str| {
+            tr.columns
+                .iter()
+                .find(|c| c.name == n)
+                .unwrap_or_else(|| panic!("{server} {n}"))
+                .type_name
+                .clone()
+        };
+        assert_eq!(ty("ubig"), "bigint unsigned", "{server}");
+        assert_eq!(ty("dec_"), "decimal(30,10)", "{server}");
+        assert_eq!(ty("e"), "enum('ok','ko')", "{server}");
+
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        let col = |n: &str| st.columns.iter().find(|c| c.name == n).unwrap();
+        let names: Vec<_> = st.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "total", "pid", "note"], "{server}");
+        assert!(col("a").primary_key && col("b").primary_key, "{server}");
+        assert!(!col("pid").primary_key && col("pid").nullable, "{server}");
+        assert!(!col("note").nullable, "{server}");
+        let def = col("note").default.clone().unwrap();
+        assert_eq!(def.trim_matches('\''), "x", "{server}");
+        let g = col("total").generated.clone().unwrap();
+        assert!(g.contains('a') && g.contains('b'), "{server} {g}");
+        assert_eq!(col("a").generated, None, "{server}");
+        let parent = s6_structure(server, &cfg, &pw, "s6_parent").await;
+        let id = parent.columns.iter().find(|c| c.name == "id").unwrap();
+        assert_eq!(id.generated.as_deref(), Some("auto_increment"), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_indexes() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        let idx = |n: &str| st.indexes.iter().find(|i| i.name == n).unwrap();
+        let pk = idx("PRIMARY");
+        assert!(pk.primary && pk.unique, "{server}");
+        assert_eq!(pk.columns, ["a", "b"], "{server}");
+        let note = idx("s6_note");
+        assert!(!note.primary && !note.unique, "{server}");
+        assert_eq!(note.columns, ["note"], "{server}");
+        let parent = s6_structure(server, &cfg, &pw, "s6_parent").await;
+        let code = parent.indexes.iter().find(|i| i.name == "code").unwrap();
+        assert!(code.unique && !code.primary, "{server}");
+        assert_eq!(code.columns, ["code"], "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_foreign_key() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        assert_eq!(st.foreign_keys.len(), 1, "{server}");
+        let fk = &st.foreign_keys[0];
+        assert_eq!(fk.name, "s6_fk", "{server}");
+        assert_eq!(fk.columns, ["pid"], "{server}");
+        assert_eq!(fk.ref_columns, ["id"], "{server}");
+        assert_eq!(fk.ref_table, s6("s6_parent"), "{server}");
+        assert_eq!(fk.on_delete, "CASCADE", "{server}");
+        assert!(
+            fk.on_update == "NO ACTION" || fk.on_update == "RESTRICT",
+            "{server} {}",
+            fk.on_update
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_check_and_constraints() {
+    use meridian_core::model::ConstraintKind;
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        let c = |n: &str| st.constraints.iter().find(|c| c.name == n);
+        let pos = c("s6_pos").unwrap_or_else(|| panic!("{server} {:?}", st.constraints));
+        assert_eq!(pos.kind, ConstraintKind::Check, "{server}");
+        assert!(
+            pos.definition.contains('a') && pos.definition.contains(">= 0"),
+            "{server} {}",
+            pos.definition
+        );
+        let pk = c("PRIMARY").unwrap();
+        assert_eq!(pk.kind, ConstraintKind::PrimaryKey, "{server}");
+        assert_eq!(pk.definition, "PRIMARY KEY (a, b)", "{server}");
+        let parent = s6_structure(server, &cfg, &pw, "s6_parent").await;
+        let u = parent
+            .constraints
+            .iter()
+            .find(|c| c.name == "code")
+            .unwrap();
+        assert_eq!(u.kind, ConstraintKind::Unique, "{server}");
+        assert_eq!(u.definition, "UNIQUE (code)", "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_ddl_is_show_create() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        let st = s6_structure(server, &cfg, &pw, "s6_child").await;
+        assert!(st.ddl.starts_with("CREATE TABLE `s6_child`"), "{server}");
+        assert!(st.ddl.ends_with(';'), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_view() {
+    for (server, cfg, pw) in servers() {
+        let t = edit_table("v_tricky");
+        let st = driver(&cfg, &pw).await.structure(&t).await.unwrap();
+        assert!(!st.columns.is_empty(), "{server}");
+        assert!(
+            st.indexes.is_empty() && st.foreign_keys.is_empty(),
+            "{server}"
+        );
+        assert!(st.constraints.is_empty(), "{server}");
+        assert!(st.ddl.starts_with("CREATE"), "{server}");
+        assert!(st.ddl.contains("VIEW `v_tricky`"), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_unknown_table_is_not_found() {
+    for (server, cfg, pw) in servers() {
+        let err = driver(&cfg, &pw)
+            .await
+            .structure(&edit_table("s6_absent"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::NotFound(m) if m == "Table introuvable : s6_absent"),
+            "{server} : {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_structure_check_is_scoped_to_table() {
+    use meridian_core::model::ConstraintKind;
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        // MariaDB : un nom de contrainte est unique par table, pas par base.
+        // MySQL : unique par base, donc deux noms distincts.
+        let (n1, n2) = if server == "mariadb" {
+            ("pos", "pos")
+        } else {
+            ("pos1", "pos2")
+        };
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            &format!(
+                "DROP TABLE IF EXISTS s6_ck1; DROP TABLE IF EXISTS s6_ck2; \
+                 CREATE TABLE s6_ck1 (id INT, j JSON, CONSTRAINT {n1} CHECK (id > 0)); \
+                 CREATE TABLE s6_ck2 (id INT, j JSON, CONSTRAINT {n2} CHECK (id < 0))"
+            ),
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let st = d.structure(&s6("s6_ck1")).await.unwrap();
+        let checks: Vec<_> = st
+            .constraints
+            .iter()
+            .filter(|c| c.kind == ConstraintKind::Check)
+            .collect();
+        assert!(
+            checks.iter().all(|c| !c.definition.contains("< 0")),
+            "{server} {checks:?}"
+        );
+        let mut names: Vec<_> = checks.iter().map(|c| c.name.as_str()).collect();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(before, names.len(), "{server} doublons {checks:?}");
+        assert!(checks.iter().any(|c| c.name == n1), "{server} {checks:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_objects_list_routines() {
+    for (server, cfg, pw) in servers() {
+        let objs = driver(&cfg, &pw).await.objects("meridian").await.unwrap();
+        let mut fns: Vec<_> = objs[0]
+            .objects
+            .iter()
+            .filter(|o| o.kind == ObjectKind::Function)
+            .map(|o| (o.name.as_str(), o.detail.as_deref()))
+            .collect();
+        fns.sort();
+        assert_eq!(
+            fns,
+            [("add_one", Some("FUNCTION")), ("touch", Some("PROCEDURE"))],
+            "{server}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_function_ddl() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let t = |n: &str| TableRef {
+            database: Some("meridian".into()),
+            schema: None,
+            name: n.into(),
+        };
+        let f = d
+            .function_ddl(&t("add_one"), Some("FUNCTION"))
+            .await
+            .unwrap();
+        assert!(f.contains("FUNCTION `add_one`"), "{server}: {f}");
+        assert!(f.ends_with(';'), "{server}: {f}");
+        let p = d
+            .function_ddl(&t("touch"), Some("PROCEDURE"))
+            .await
+            .unwrap();
+        assert!(p.contains("PROCEDURE `touch`"), "{server}: {p}");
+        for bad in [None, Some("TRIGGER")] {
+            let err = d.function_ddl(&t("touch"), bad).await.unwrap_err();
+            assert!(matches!(err, CoreError::Query(_)), "{server}: {err:?}");
+        }
+    }
+}
+
+fn export_channel(id: &str) -> QueryChannel {
+    QueryChannel {
+        id: id.into(),
+        database: None,
+    }
+}
+
+fn export_table(name: &str, filters: Vec<Filter>) -> ExportSource {
+    ExportSource::Table {
+        table: TableRef {
+            database: Some("meridian".into()),
+            schema: None,
+            name: name.into(),
+        },
+        sort: vec![Sort {
+            column: "id".into(),
+            descending: false,
+        }],
+        filters,
+    }
+}
+
+fn export_query(sql: &str) -> ExportSource {
+    ExportSource::Query {
+        database: None,
+        sql: sql.into(),
+    }
+}
+
+/// `s6_many` : ids 1 à 20 000 (CTE récursive de profondeur 200, sous la limite par défaut de MySQL).
+const S6_MANY: &str = "DROP TABLE IF EXISTS s6_many; \
+    CREATE TABLE s6_many (id INT PRIMARY KEY); \
+    INSERT INTO s6_many \
+      WITH RECURSIVE s (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 199) \
+      SELECT a.n * 100 + b.n + 1 FROM s a, s b WHERE b.n < 100";
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_values_match_page() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let page = d.page(&by_id(tricky(), 300)).await.unwrap();
+        let (columns, rows, _) = common::collect(
+            &d,
+            &export_channel("e-values"),
+            &export_table("tricky", vec![]),
+        )
+        .await;
+        assert_eq!(columns, page.columns, "{server}");
+        assert_eq!(rows.len(), page.rows.len(), "{server}");
+        for (i, (got, want)) in rows[0].iter().zip(&page.rows[0]).enumerate() {
+            if !matches!(want, Value::Bytes { .. }) {
+                assert_eq!(got, want, "{server} : {}", columns[i].name);
+            }
+        }
+        let cell = |name: &str| &rows[0][columns.iter().position(|c| c.name == name).unwrap()];
+        assert_eq!(
+            cell("ubig"),
+            &Value::Decimal("18446744073709551615".into()),
+            "{server}"
+        );
+        assert_eq!(cell("t"), &Value::Time("-838:59:59".into()), "{server}");
+        assert_eq!(
+            cell("at"),
+            &Value::Timestamp("2026-01-02 03:04:05.123456".into()),
+            "{server}"
+        );
+        assert_eq!(cell("s"), &Value::Text("émoji 🚀".into()), "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_blob_complete() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let ch = export_channel("e-blob");
+        let src = export_table("tricky", vec![filter("id", FilterOp::Eq, "2")]);
+        let (columns, rows, _) = common::collect(&d, &ch, &src).await;
+        let b = columns.iter().position(|c| c.name == "b").unwrap();
+        let (_, from_query, _) =
+            common::collect(&d, &ch, &export_query("SELECT b FROM tricky WHERE id = 2")).await;
+        for cell in [&rows[0][b], &from_query[0][0]] {
+            match cell {
+                Value::Bytes { len, preview_hex } => {
+                    assert_eq!(*len, 5_000_000, "{server}");
+                    assert_eq!(preview_hex.len(), 10_000_000, "{server}");
+                    assert!(preview_hex.starts_with("abab"), "{server}");
+                }
+                v => panic!("{server} : attendu Bytes, obtenu {v:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_zero_date() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "SET SESSION sql_mode = ''; DROP TABLE IF EXISTS s6_dates; \
+             CREATE TABLE s6_dates (id INT PRIMARY KEY, d DATE, dt DATETIME); \
+             INSERT INTO s6_dates VALUES (1, '0000-00-00', '0000-00-00 00:00:00')",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let mut q = by_id(tricky(), 300);
+        q.table.name = "s6_dates".into();
+        let page = d.page(&q).await.unwrap();
+        let (columns, rows, _) = common::collect(
+            &d,
+            &export_channel("e-zero"),
+            &export_table("s6_dates", vec![]),
+        )
+        .await;
+        assert_eq!(columns, page.columns, "{server}");
+        assert_eq!(rows, page.rows, "{server}");
+        assert_eq!(rows.len(), 1, "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_many_rows_streams() {
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch((cfg.clone(), pw.clone()), S6_MANY).await;
+        let d = driver(&cfg, &pw).await;
+        let (_, rows, max_batch) = common::collect(
+            &d,
+            &export_channel("e-many"),
+            &export_table("s6_many", vec![]),
+        )
+        .await;
+        assert_eq!(rows.len(), 20_000, "{server}");
+        assert_eq!(max_batch, 500, "{server}");
+        assert_eq!(rows[0], [Value::Int(1)], "{server}");
+        assert_eq!(rows[19_999], [Value::Int(20_000)], "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_cancel() {
+    let _s = S6.lock().await;
+    let one = export_query("SELECT 1");
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch((cfg.clone(), pw.clone()), S6_MANY).await;
+        let d = std::sync::Arc::new(driver(&cfg, &pw).await);
+        for drop_receiver in [false, true] {
+            // 20 000 lignes à 1 ms : au moins 20 s si rien ne l'arrête.
+            let (outcome, received, elapsed) = common::stop_export_after_first_batch(
+                std::sync::Arc::clone(&d),
+                "e-cancel",
+                None,
+                export_query("SELECT *, SLEEP(0.001) FROM s6_many"),
+                drop_receiver,
+            )
+            .await;
+            let case = format!("{server}, drop_receiver = {drop_receiver}");
+
+            assert!(
+                matches!(outcome, Err(CoreError::Cancelled)),
+                "{case} : {outcome:?}"
+            );
+            assert!(received < 20_000, "{case} : {received}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(10),
+                "{case} : {elapsed:?}"
+            );
+            // Le même canal sert encore, un nouveau aussi.
+            let (_, rows, _) = common::collect(&*d, &export_channel("e-cancel"), &one).await;
+            assert_eq!(rows, [vec![Value::Int(1)]], "{case}");
+            let (_, rows, _) = common::collect(&*d, &export_channel("e-cancel-next"), &one).await;
+            assert_eq!(rows, [vec![Value::Int(1)]], "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_uses_channel_database() {
+    for (server, cfg, pw) in servers() {
+        let d = driver(&cfg, &pw).await;
+        let ch = QueryChannel {
+            id: "e-db".into(),
+            database: Some("meridian_other".into()),
+        };
+        let (_, rows, _) = common::collect(&d, &ch, &export_query("SELECT DATABASE()")).await;
+        assert_eq!(
+            rows,
+            [vec![Value::Text("meridian_other".into())]],
+            "{server}"
+        );
+        let err = d
+            .export(&ch, &export_query("DO 1"), tokio::sync::mpsc::channel(8).0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Query(m) if m.contains("rien à exporter")),
+            "{server} : {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_query_refuses_writes() {
+    // L'export relance l'instruction : un DELETE … RETURNING (MariaDB) ne doit rien effacer.
+    // Préparé, il n'annonce pas de colonnes : refusé avant d'être exécuté (« rien à
+    // exporter ») ; la transaction READ ONLY couvre le reste. MySQL n'a pas de DML qui
+    // renvoie des lignes : seule la relecture compte.
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS s6_ro; CREATE TABLE s6_ro (id INT); \
+             INSERT INTO s6_ro VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let ch = export_channel("e-ro");
+        if server == "mariadb" {
+            for sql in [
+                "DELETE FROM s6_ro WHERE id <= 5 RETURNING id",
+                "INSERT INTO s6_ro VALUES (99) RETURNING id",
+            ] {
+                // Récepteur gardé : `Columns` part avant l'exécution.
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let err = d.export(&ch, &export_query(sql), tx).await.unwrap_err();
+                assert!(
+                    matches!(&err, CoreError::Query(m)
+                        if m.contains("seules les lectures") || m.contains("rien à exporter")),
+                    "{server} : {sql} : {err:?}"
+                );
+            }
+        }
+        // Rien n'a changé, et le canal sert encore (transaction refermée).
+        let (_, rows, _) = common::collect(
+            &d,
+            &ch,
+            &export_query("SELECT CAST(COUNT(*) AS SIGNED), MAX(id) FROM s6_ro"),
+        )
+        .await;
+        assert_eq!(rows, [vec![Value::Int(10), Value::Int(10)]], "{server}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn mysql_export_blob_beyond_hex_limit() {
+    // Au-delà de `max_allowed_packet / 2` (8 Mo sur MariaDB), `HEX()` renverrait NULL :
+    // l'export doit lire les octets bruts.
+    let _s = S6.lock().await;
+    for (server, cfg, pw) in servers() {
+        common::mysql_batch(
+            (cfg.clone(), pw.clone()),
+            "DROP TABLE IF EXISTS s6_huge; \
+             CREATE TABLE s6_huge (id INT PRIMARY KEY, b LONGBLOB); \
+             INSERT INTO s6_huge VALUES (1, REPEAT(x'ab', 9000000))",
+        )
+        .await;
+        let d = driver(&cfg, &pw).await;
+        let (columns, rows, _) = common::collect(
+            &d,
+            &export_channel("e-huge"),
+            &export_table("s6_huge", vec![]),
+        )
+        .await;
+        let b = columns.iter().position(|c| c.name == "b").unwrap();
+        match &rows[0][b] {
+            Value::Bytes { len, preview_hex } => {
+                assert_eq!(*len, 9_000_000, "{server}");
+                assert_eq!(preview_hex.len(), 2 * len, "{server}");
+                assert!(preview_hex.starts_with("abab"), "{server}");
+            }
+            v => panic!("{server} : attendu Bytes, obtenu {v:?}"),
+        }
     }
 }

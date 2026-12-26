@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use meridian_core::driver::connect::Credentials;
 use meridian_core::error::CoreError;
+use meridian_core::export::{run_export, ExportOptions};
 use meridian_core::model::{
-    Change, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount, SchemaObjects, TableRef,
+    Change, ExportSource, Filter, Page, PageQuery, QueryChannel, QueryResult, RowCount,
+    SchemaObjects, TableRef, TableStructure,
 };
 use meridian_core::secrets::{db_password_key, ssh_secret_key, KeychainSecrets, SecretStore};
 use meridian_core::session::SessionManager;
+use meridian_core::settings::Settings;
 use meridian_core::sql::{split_statements, StatementSpan};
 use meridian_core::ssh::{trust_host_key, HostKeyFiles};
 use meridian_core::store::{ConnectionConfig, Engine, Group, SshAuth, Store, DEFAULT_SSH_PORT};
@@ -69,12 +72,14 @@ pub struct AppState {
     sessions: SessionManager,
     secrets: Arc<dyn SecretStore>,
     host_keys: HostKeyFiles,
+    dir: PathBuf,
 }
 
 impl AppState {
     pub fn new(dir: PathBuf, secrets: Arc<dyn SecretStore>, host_keys: HostKeyFiles) -> Self {
         Self {
             store: Mutex::new(Store::load(&dir)),
+            dir,
             host_keys,
             sessions: SessionManager::new(),
             secrets,
@@ -304,6 +309,18 @@ impl AppState {
             .ok_or_else(|| CoreError::NotFound(format!("Connexion inconnue : {id}")))?)
     }
 
+    /// Réglages lus à chaque appel : jamais d'erreur (défauts si le fichier est absent ou illisible).
+    pub fn get_settings(&self) -> Settings {
+        Settings::load(&self.dir)
+    }
+
+    /// Enregistre les réglages bornés et renvoie la version bornée.
+    pub fn save_settings(&self, settings: Settings) -> Result<Settings, CommandError> {
+        let settings = settings.normalized();
+        settings.save(&self.dir)?;
+        Ok(settings)
+    }
+
     pub fn list_groups(&self) -> Vec<Group> {
         self.store().groups().to_vec()
     }
@@ -382,6 +399,69 @@ impl AppState {
             .driver(session_id)
             .await?
             .cancel(channel_id)
+            .await?)
+    }
+
+    pub async fn get_structure(
+        &self,
+        session_id: &str,
+        table: TableRef,
+    ) -> Result<TableStructure, CommandError> {
+        Ok(self
+            .sessions
+            .driver(session_id)
+            .await?
+            .structure(&table)
+            .await?)
+    }
+
+    pub async fn function_ddl(
+        &self,
+        session_id: &str,
+        function: TableRef,
+        detail: Option<String>,
+    ) -> Result<String, CommandError> {
+        Ok(self
+            .sessions
+            .driver(session_id)
+            .await?
+            .function_ddl(&function, detail.as_deref())
+            .await?)
+    }
+
+    /// Exporte vers `path` sur un canal dédié `export:<id>` (indépendant des onglets de requête).
+    /// Attend la fin : `run_export` doit aller au bout pour fermer le canal et nettoyer le `.part`.
+    pub async fn export_data(
+        &self,
+        session_id: &str,
+        export_id: &str,
+        source: ExportSource,
+        options: ExportOptions,
+        path: PathBuf,
+        progress: impl Fn(u64) + Send + 'static,
+    ) -> Result<u64, CommandError> {
+        let driver = self.sessions.driver(session_id).await?;
+        let database = match &source {
+            ExportSource::Table { table, .. } => table.database.clone(),
+            ExportSource::Query { database, .. } => database.clone(),
+        };
+        let channel = QueryChannel {
+            id: format!("export:{export_id}"),
+            database,
+        };
+        Ok(run_export(driver, channel, source, options, path, progress).await?)
+    }
+
+    pub async fn cancel_export(
+        &self,
+        session_id: &str,
+        export_id: &str,
+    ) -> Result<(), CommandError> {
+        Ok(self
+            .sessions
+            .driver(session_id)
+            .await?
+            .cancel(&format!("export:{export_id}"))
             .await?)
     }
 
@@ -472,6 +552,21 @@ mod tests {
 
     fn mem_state(dir: &Path) -> AppState {
         AppState::new(dir.into(), Arc::new(MemorySecrets::default()), files(dir))
+    }
+
+    #[test]
+    fn settings_default_then_saved_and_clamped() {
+        let dir = tempdir();
+        let st = mem_state(dir.path());
+        assert_eq!(st.get_settings(), Settings::default());
+        let saved = st
+            .save_settings(Settings {
+                page_size: 99999,
+                ..Settings::default()
+            })
+            .unwrap();
+        assert_eq!(saved.page_size, 1000);
+        assert_eq!(st.get_settings().page_size, 1000);
     }
 
     fn state_with_memory() -> (AppState, Arc<MemorySecrets>, TempDir) {
@@ -1307,5 +1402,127 @@ mod tests {
         let creds = st.credentials_for_connect(&c).unwrap();
         assert_eq!(creds.ssh_secret.as_deref(), Some("pw"));
         assert_eq!(creds.db_password.as_deref(), Some("d"));
+    }
+
+    fn csv_opts() -> meridian_core::export::ExportOptions {
+        meridian_core::export::ExportOptions {
+            format: meridian_core::export::ExportFormat::Csv,
+            bom: false,
+        }
+    }
+
+    fn table_source(name: &str) -> ExportSource {
+        ExportSource::Table {
+            table: table(name),
+            sort: vec![],
+            filters: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn get_structure_delegates() {
+        let (st, _s, _d) = state_with_memory();
+        let (_f, path) = fixture_with_table("t", 1);
+        let sid = sqlite_session(&st, path).await;
+        let s = st.get_structure(&sid, table("t")).await.unwrap();
+        assert!(!s.columns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn export_data_writes_file_and_reports() {
+        let (st, _s, _d) = state_with_memory();
+        let (_f, path) = fixture_with_table("t", 25);
+        let sid = sqlite_session(&st, path).await;
+        let out_dir = tempdir();
+        let out = out_dir.path().join("t.csv");
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen2 = seen.clone();
+        let n = st
+            .export_data(
+                &sid,
+                "e1",
+                table_source("t"),
+                csv_opts(),
+                out.clone(),
+                move |r| seen2.lock().unwrap().push(r),
+            )
+            .await
+            .unwrap();
+        assert_eq!(n, 25);
+        assert_eq!(seen.lock().unwrap().last().copied(), Some(25));
+        assert!(out.exists());
+    }
+
+    #[tokio::test]
+    async fn export_data_unknown_session_is_error() {
+        let (st, _s, _d) = state_with_memory();
+        let out_dir = tempdir();
+        let e = st
+            .export_data(
+                "nope",
+                "e1",
+                table_source("t"),
+                csv_opts(),
+                out_dir.path().join("x.csv"),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "not_found");
+        let e = st.cancel_export("nope", "e1").await.unwrap_err();
+        assert_eq!(e.code, "not_found");
+        let e = st.get_structure("nope", table("t")).await.unwrap_err();
+        assert_eq!(e.code, "not_found");
+    }
+
+    #[tokio::test]
+    async fn cancel_export_stops_running_export() {
+        let (st, _s, _d) = state_with_memory();
+        let st = Arc::new(st);
+        let (_f, path) = fixture_with_table("big", 200_000);
+        let sid = sqlite_session(&st, path).await;
+        let out_dir = tempdir();
+        let out = out_dir.path().join("big.csv");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let task = {
+            let (st, sid, out) = (st.clone(), sid.clone(), out.clone());
+            tokio::spawn(async move {
+                st.export_data(&sid, "e1", table_source("big"), csv_opts(), out, move |r| {
+                    let _ = tx.send(r);
+                })
+                .await
+            })
+        };
+        rx.recv().await.expect("l'export doit démarrer");
+        st.cancel_export(&sid, "e1").await.unwrap();
+        let e = task.await.unwrap().unwrap_err();
+        assert_eq!(e.code, "cancelled");
+        assert!(!out.exists());
+        assert!(!out_dir.path().join("big.csv.part").exists());
+    }
+
+    #[tokio::test]
+    async fn export_channel_is_separate_from_query_channel() {
+        let (st, _s, _d) = state_with_memory();
+        let (_f, path) = fixture_with_table("t", 5);
+        let sid = sqlite_session(&st, path).await;
+        let q = QueryChannel {
+            id: "query:1".into(),
+            database: None,
+        };
+        st.run_statement(&sid, q, "BEGIN").await.unwrap();
+        let out_dir = tempdir();
+        let n = st
+            .export_data(
+                &sid,
+                "e2",
+                table_source("t"),
+                csv_opts(),
+                out_dir.path().join("t.csv"),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(n, 5);
     }
 }

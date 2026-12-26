@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,13 +12,17 @@ use postgres_native_tls::MakeTlsConnector;
 use tokio::sync::Mutex;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{to_sql_checked, Format, IsNull, Kind, ToSql, Type};
-use tokio_postgres::{CancelToken, Client, NoTls, SimpleQueryMessage, SimpleQueryRow};
+use tokio_postgres::{CancelToken, Client, NoTls, Row, SimpleQueryMessage, SimpleQueryRow};
+
+mod ddl;
+mod export;
 
 use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, QueryChannel,
-    QueryResult, RowCount, SchemaObjects, TableRef, Value,
+    Change, Column, ColumnInfo, ColumnKind, ConstraintInfo, ConstraintKind, DbObject, ExportBatch,
+    ExportSource, Filter, ForeignKeyInfo, IndexInfo, ObjectKind, Page, PageQuery, QueryChannel,
+    QueryResult, RowCount, SchemaObjects, TableRef, TableStructure, Value,
 };
 use crate::sql::{
     build_change, count_rows, qualified_table, select_page_projected, Built, Dialect, Postgres,
@@ -58,6 +63,10 @@ struct PgChannel {
     client: Mutex<Client>,
     /// Pris à l'ouverture : `cancel` l'utilise sans verrouiller `client`.
     cancel: CancelToken,
+    /// Annulation demandée pendant l'export en cours (remis à faux par chaque export) :
+    /// une demande arrivée au serveur avant le début de la lecture serait perdue,
+    /// l'export lit donc aussi ce drapeau entre deux lignes.
+    cancelled: AtomicBool,
 }
 
 /// Usage d'un client : `count` a le sien, pour qu'un `COUNT(*)` lent ne bloque
@@ -225,6 +234,7 @@ impl PostgresDriver {
             database: db.to_string(),
             cancel: client.cancel_token(),
             client: Mutex::new(client),
+            cancelled: AtomicBool::new(false),
         });
         self.lock_channels()
             .insert(ch.id.clone(), Arc::clone(&channel));
@@ -234,6 +244,8 @@ impl PostgresDriver {
     /// Demande au serveur d'interrompre l'instruction en cours de `channel`
     /// (nouvelle connexion, comme l'exige le protocole).
     async fn cancel_running(&self, channel: &PgChannel) -> Result<()> {
+        // Posé avant l'envoi : un export le voit même si la demande arrive trop tôt au serveur.
+        channel.cancelled.store(true, Ordering::SeqCst);
         let sent = if self.ssl != SslMode::Off {
             let tls = MakeTlsConnector::new(tls_connector(self.ssl)?);
             channel.cancel.cancel_query(tls).await
@@ -377,6 +389,38 @@ fn connection_err(address: &str, e: tokio_postgres::Error) -> CoreError {
     }
 }
 
+/// Ajoute aux schémas les fonctions et procédures (hors agrégats et extensions),
+/// une entrée par surcharge, `detail` = arguments d'identité.
+async fn push_functions(client: &Client, out: &mut [SchemaObjects]) -> Result<()> {
+    let rows = client
+        .query(
+            "SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid) \
+             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE p.prokind IN ('f', 'p') \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
+               AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e') \
+             ORDER BY n.nspname COLLATE \"C\", p.proname COLLATE \"C\", pg_get_function_identity_arguments(p.oid) COLLATE \"C\"",
+            &[],
+        )
+        .await
+        .map_err(query_err)?;
+    for r in &rows {
+        let schema: String = r.get(0);
+        if let Some(s) = out
+            .iter_mut()
+            .find(|s| s.schema.as_deref() == Some(&schema))
+        {
+            s.objects.push(DbObject {
+                name: r.get(1),
+                kind: ObjectKind::Function,
+                detail: Some(r.get(2)),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn query_err(e: tokio_postgres::Error) -> CoreError {
     CoreError::Query(server_message(&e))
 }
@@ -457,45 +501,18 @@ impl Driver for PostgresDriver {
                 s.objects.push(DbObject {
                     name: r.get(1),
                     kind,
+                    detail: None,
                 });
             }
         }
+        push_functions(&client, &mut out).await?;
         Ok(out)
     }
 
     async fn page(&self, q: &PageQuery) -> Result<Page> {
         let client = self.client_for(&q.table, Purpose::Browse).await?;
-        let stmt = client
-            .prepare(&format!(
-                "SELECT * FROM {}",
-                qualified_table(&Postgres, &q.table)
-            ))
-            .await
-            .map_err(query_err)?;
-        let types: Vec<Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
-        let columns: Vec<Column> = stmt
-            .columns()
-            .iter()
-            .map(|c| Column {
-                name: c.name().to_string(),
-                type_name: type_name(c.type_()),
-                editable: is_editable(c.type_()),
-                kind: column_kind(c.type_()),
-                enum_values: enum_values(c.type_()),
-            })
-            .collect();
-        let projected: Vec<(String, Projection)> = columns
-            .iter()
-            .zip(&types)
-            .map(|(c, t)| {
-                let p = if is_bytea(t) {
-                    Projection::BytesPreview
-                } else {
-                    Projection::Text
-                };
-                (c.name.clone(), p)
-            })
-            .collect();
+        let (columns, types) = table_columns(&client, &q.table).await?;
+        let projected = projections(&columns, &types, Projection::BytesPreview);
         let built = select_page_projected(&Postgres, q, &projected);
         let params = text_params(&built);
         let rows = client
@@ -506,28 +523,7 @@ impl Driver for PostgresDriver {
         let limit = q.limit as usize;
         let mut out = Vec::with_capacity(rows.len().min(limit + 1));
         for row in &rows {
-            let mut cells = Vec::with_capacity(types.len());
-            for (i, ty) in types.iter().enumerate() {
-                let name = format!("_m{i}");
-                let cell = if is_bytea(ty) {
-                    let len: Option<i32> = row
-                        .try_get(format!("{name}_len").as_str())
-                        .map_err(query_err)?;
-                    let hex: Option<String> = row.try_get(name.as_str()).map_err(query_err)?;
-                    match len {
-                        None => Value::Null,
-                        Some(len) => Value::Bytes {
-                            len: usize::try_from(len).unwrap_or(0),
-                            preview_hex: hex.unwrap_or_default(),
-                        },
-                    }
-                } else {
-                    let text: Option<&str> = row.try_get(name.as_str()).map_err(query_err)?;
-                    text.map_or(Value::Null, |t| pg_text_to_value(ty, t))
-                };
-                cells.push(cell);
-            }
-            out.push(cells);
+            out.push(projected_row(row, &types)?);
         }
         let has_more = out.len() > limit;
         out.truncate(limit);
@@ -552,6 +548,231 @@ impl Driver for PostgresDriver {
             .await
             .map_err(query_err)?;
         Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    async fn structure(&self, t: &TableRef) -> Result<TableStructure> {
+        let client = self.client_for(t, Purpose::Browse).await?;
+        let rel = qualified_table(&Postgres, t);
+        let Some(row) = client
+            .query_opt(
+                "SELECT c.relkind::text, \
+                        CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) END, \
+                        CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END \
+                 FROM pg_class c WHERE c.oid = to_regclass($1)",
+                &[&rel],
+            )
+            .await
+            .map_err(query_err)?
+        else {
+            return Err(CoreError::NotFound(format!("Table introuvable : {rel}")));
+        };
+        let relkind: String = row.get(0);
+        let view_def: Option<String> = row.get(1);
+        let part_key: Option<String> = row.get(2);
+        let kind = match (relkind.as_str(), view_def, part_key) {
+            ("v", Some(def), _) => ddl::PgRelKind::View { def },
+            ("m", Some(def), _) => ddl::PgRelKind::MaterializedView { def },
+            ("p", _, Some(key)) => ddl::PgRelKind::Partitioned { key },
+            _ => ddl::PgRelKind::Table,
+        };
+
+        let columns: Vec<ColumnInfo> = client
+            .query(
+                "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), \
+                        NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), \
+                        a.attgenerated::text, a.attidentity::text, \
+                        EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid \
+                                AND i.indisprimary AND a.attnum = ANY(i.indkey)) \
+                 FROM pg_attribute a \
+                 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                 WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped \
+                 ORDER BY a.attnum",
+                &[&rel],
+            )
+            .await
+            .map_err(query_err)?
+            .iter()
+            .map(|r| {
+                let expr: Option<String> = r.get(3);
+                let generated: String = r.get(4);
+                let identity: String = r.get(5);
+                let (default, generated) = match (generated.as_str(), identity.as_str()) {
+                    ("s", _) => (
+                        None,
+                        Some(format!(
+                            "GENERATED ALWAYS AS ({}) STORED",
+                            expr.unwrap_or_default()
+                        )),
+                    ),
+                    ("v", _) => (
+                        None,
+                        Some(format!(
+                            "GENERATED ALWAYS AS ({}) VIRTUAL",
+                            expr.unwrap_or_default()
+                        )),
+                    ),
+                    (_, "a") => (None, Some("GENERATED ALWAYS AS IDENTITY".to_string())),
+                    (_, "d") => (None, Some("GENERATED BY DEFAULT AS IDENTITY".to_string())),
+                    _ => (expr, None),
+                };
+                ColumnInfo {
+                    name: r.get(0),
+                    type_name: r.get(1),
+                    nullable: r.get(2),
+                    default,
+                    primary_key: r.get(6),
+                    generated,
+                }
+            })
+            .collect();
+
+        let mut indexes = Vec::new();
+        let mut loose_index_defs = Vec::new();
+        let index_rows = client
+            .query(
+                "SELECT ic.relname::text, i.indisunique, i.indisprimary, \
+                        pg_get_expr(i.indpred, i.indrelid), \
+                        ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true) \
+                              FROM generate_series(1, i.indnkeyatts::int) k ORDER BY k)::text[], \
+                        pg_get_indexdef(i.indexrelid), \
+                        EXISTS (SELECT 1 FROM pg_constraint co WHERE co.conindid = i.indexrelid \
+                                AND co.conrelid = i.indrelid AND co.contype IN ('p', 'u', 'x')) \
+                 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
+                 WHERE i.indrelid = to_regclass($1) AND i.indisvalid \
+                 ORDER BY i.indisprimary DESC, ic.relname COLLATE \"C\"",
+                &[&rel],
+            )
+            .await
+            .map_err(query_err)?;
+        for r in &index_rows {
+            indexes.push(IndexInfo {
+                name: r.get(0),
+                unique: r.get(1),
+                primary: r.get(2),
+                predicate: r.get(3),
+                columns: r.get(4),
+            });
+            if !r.get::<_, bool>(6) {
+                loose_index_defs.push(r.get::<_, String>(5));
+            }
+        }
+
+        const COLS: &str =
+            "ARRAY(SELECT a.attname::text FROM unnest({keys}) WITH ORDINALITY k(n, o) \
+             JOIN pg_attribute a ON a.attrelid = {rel} AND a.attnum = k.n ORDER BY k.o)";
+        let fk_rows = client
+            .query(
+                &format!(
+                    "SELECT co.conname::text, {}, rn.nspname::text, rc.relname::text, {}, \
+                            co.confupdtype::text, co.confdeltype::text \
+                     FROM pg_constraint co \
+                     JOIN pg_class rc ON rc.oid = co.confrelid \
+                     JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
+                     WHERE co.conrelid = to_regclass($1) AND co.contype = 'f' \
+                     ORDER BY co.conname COLLATE \"C\"",
+                    COLS.replace("{keys}", "co.conkey")
+                        .replace("{rel}", "co.conrelid"),
+                    COLS.replace("{keys}", "co.confkey")
+                        .replace("{rel}", "co.confrelid"),
+                ),
+                &[&rel],
+            )
+            .await
+            .map_err(query_err)?;
+        let action = |code: String| {
+            match code.as_str() {
+                "r" => "RESTRICT",
+                "c" => "CASCADE",
+                "n" => "SET NULL",
+                "d" => "SET DEFAULT",
+                _ => "NO ACTION",
+            }
+            .to_string()
+        };
+        let foreign_keys: Vec<ForeignKeyInfo> = fk_rows
+            .iter()
+            .map(|r| ForeignKeyInfo {
+                name: r.get(0),
+                columns: r.get(1),
+                ref_table: TableRef {
+                    database: t.database.clone(),
+                    schema: Some(r.get(2)),
+                    name: r.get(3),
+                },
+                ref_columns: r.get(4),
+                on_update: action(r.get(5)),
+                on_delete: action(r.get(6)),
+            })
+            .collect();
+
+        let constraint_rows = client
+            .query(
+                "SELECT conname::text, contype::text, pg_get_constraintdef(oid) \
+                 FROM pg_constraint \
+                 WHERE conrelid = to_regclass($1) AND contype IN ('p', 'u', 'c', 'x', 'f') \
+                 ORDER BY array_position(ARRAY['p', 'u', 'c', 'x', 'f'], contype::text), \
+                          conname COLLATE \"C\"",
+                &[&rel],
+            )
+            .await
+            .map_err(query_err)?;
+        let mut constraints = Vec::new();
+        let mut ddl_constraints = Vec::new();
+        for r in &constraint_rows {
+            let name: String = r.get(0);
+            let kind = match r.get::<_, String>(1).as_str() {
+                "p" => Some(ConstraintKind::PrimaryKey),
+                "u" => Some(ConstraintKind::Unique),
+                "c" => Some(ConstraintKind::Check),
+                "x" => Some(ConstraintKind::Exclusion),
+                _ => None,
+            };
+            let definition: String = r.get(2);
+            if let Some(kind) = kind {
+                constraints.push(ConstraintInfo {
+                    name: name.clone(),
+                    kind,
+                    definition: definition.clone(),
+                });
+            }
+            ddl_constraints.push((name, definition));
+        }
+
+        let ddl = ddl::table_ddl(t, &kind, &columns, &ddl_constraints, &loose_index_defs);
+        Ok(TableStructure {
+            columns,
+            indexes,
+            foreign_keys,
+            constraints,
+            ddl,
+        })
+    }
+
+    async fn function_ddl(&self, f: &TableRef, detail: Option<&str>) -> Result<String> {
+        let client = self.client_for(f, Purpose::Browse).await?;
+        let detail = detail.unwrap_or("");
+        // `to_regprocedure` refuse les noms d'arguments (« t text ») que renvoie `detail` :
+        // on compare donc directement aux arguments d'identité.
+        let def: Option<String> = client
+            .query_opt(
+                "SELECT pg_get_functiondef(p.oid) FROM pg_proc p \
+                 JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.prokind IN ('f', 'p') \
+                   AND n.nspname = COALESCE($1::text, current_schema()) \
+                   AND p.proname = $2::text \
+                   AND pg_get_function_identity_arguments(p.oid) = $3::text",
+                &[&f.schema, &f.name, &detail],
+            )
+            .await
+            .map_err(query_err)?
+            .map(|r| r.get(0));
+        def.ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "Fonction introuvable : {}.{}({detail})",
+                f.schema.as_deref().unwrap_or("?"),
+                f.name
+            ))
+        })
     }
 
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {
@@ -623,7 +844,7 @@ impl Driver for PostgresDriver {
                 SimpleQueryMessage::Row(row) => {
                     total_rows += 1;
                     if rows.len() < keep {
-                        rows.push(result_row(&row, &types)?);
+                        rows.push(result_row(&row, &types, Some(RESULT_PREVIEW_BYTES))?);
                     }
                 }
                 SimpleQueryMessage::CommandComplete(n) if columns.is_empty() => {
@@ -671,6 +892,19 @@ impl Driver for PostgresDriver {
                 let _ = self.cancel_running(&c).await;
             }
         }
+    }
+
+    async fn export(
+        &self,
+        ch: &QueryChannel,
+        src: &ExportSource,
+        tx: tokio::sync::mpsc::Sender<ExportBatch>,
+    ) -> Result<u64> {
+        let channel = self.channel(ch).await?;
+        let client = channel.client.lock().await;
+        // Remis à faux verrou pris : une demande visant une instruction précédente ne compte pas.
+        channel.cancelled.store(false, Ordering::SeqCst);
+        export::stream(self, &channel, &client, src, tx).await
     }
 
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
@@ -732,8 +966,72 @@ fn result_column(name: &str, ty: &Type) -> Column {
     }
 }
 
+/// Colonnes d'une lecture de table (`page`, export) et leurs types.
+async fn table_columns(client: &Client, t: &TableRef) -> Result<(Vec<Column>, Vec<Type>)> {
+    let stmt = client
+        .prepare(&format!("SELECT * FROM {}", qualified_table(&Postgres, t)))
+        .await
+        .map_err(query_err)?;
+    let types: Vec<Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
+    let columns = stmt
+        .columns()
+        .iter()
+        .map(|c| Column {
+            name: c.name().to_string(),
+            type_name: type_name(c.type_()),
+            editable: is_editable(c.type_()),
+            kind: column_kind(c.type_()),
+            enum_values: enum_values(c.type_()),
+        })
+        .collect();
+    Ok((columns, types))
+}
+
+/// Lecture de chaque colonne : texte, ou `bytes` (aperçu ou valeur entière) pour un `bytea`.
+fn projections(columns: &[Column], types: &[Type], bytes: Projection) -> Vec<(String, Projection)> {
+    columns
+        .iter()
+        .zip(types)
+        .map(|(c, t)| {
+            let p = if is_bytea(t) { bytes } else { Projection::Text };
+            (c.name.clone(), p)
+        })
+        .collect()
+}
+
+/// Convertit une ligne lue avec [`projections`] (colonnes `_m{i}`, `_m{i}_len`).
+fn projected_row(row: &Row, types: &[Type]) -> Result<Vec<Value>> {
+    let mut cells = Vec::with_capacity(types.len());
+    for (i, ty) in types.iter().enumerate() {
+        let name = format!("_m{i}");
+        let cell = if is_bytea(ty) {
+            let len: Option<i32> = row
+                .try_get(format!("{name}_len").as_str())
+                .map_err(query_err)?;
+            let hex: Option<String> = row.try_get(name.as_str()).map_err(query_err)?;
+            match len {
+                None => Value::Null,
+                Some(len) => Value::Bytes {
+                    len: usize::try_from(len).unwrap_or(0),
+                    preview_hex: hex.unwrap_or_default(),
+                },
+            }
+        } else {
+            let text: Option<&str> = row.try_get(name.as_str()).map_err(query_err)?;
+            text.map_or(Value::Null, |t| pg_text_to_value(ty, t))
+        };
+        cells.push(cell);
+    }
+    Ok(cells)
+}
+
 /// Convertit une ligne reçue au format texte ; `types` donne le type de chaque colonne.
-fn result_row(row: &SimpleQueryRow, types: &[Type]) -> Result<Vec<Value>> {
+/// `preview_bytes` : octets gardés d'un `bytea` (`None` : tous, pour l'export).
+fn result_row(
+    row: &SimpleQueryRow,
+    types: &[Type],
+    preview_bytes: Option<usize>,
+) -> Result<Vec<Value>> {
     types
         .iter()
         .enumerate()
@@ -741,19 +1039,23 @@ fn result_row(row: &SimpleQueryRow, types: &[Type]) -> Result<Vec<Value>> {
             let text = row.try_get(i).map_err(query_err)?;
             Ok(match text {
                 None => Value::Null,
-                Some(t) if is_bytea(ty) => bytea_value(t),
+                Some(t) if is_bytea(ty) => bytea_value(t, preview_bytes),
                 Some(t) => pg_text_to_value(ty, t),
             })
         })
         .collect()
 }
 
-/// `bytea` au format `\x…` : longueur en octets et aperçu des premiers octets.
-fn bytea_value(text: &str) -> Value {
+/// `bytea` au format `\x…` : longueur en octets et hexadécimal des `preview_bytes`
+/// premiers octets (`None` : tous).
+fn bytea_value(text: &str, preview_bytes: Option<usize>) -> Value {
     match text.strip_prefix("\\x") {
         Some(hex) => Value::Bytes {
             len: hex.len() / 2,
-            preview_hex: hex[..hex.len().min(RESULT_PREVIEW_BYTES * 2)].to_string(),
+            preview_hex: match preview_bytes {
+                Some(n) => hex[..hex.len().min(n * 2)].to_string(),
+                None => hex.to_string(),
+            },
         },
         None => Value::Unknown {
             type_name: "bytea".into(),
@@ -1226,13 +1528,27 @@ mod tests {
     #[test]
     fn bytea_preview_keeps_32_bytes() {
         assert_eq!(
-            bytea_value(&format!("\\x{}", "ab".repeat(40))),
+            bytea_value(
+                &format!("\\x{}", "ab".repeat(40)),
+                Some(RESULT_PREVIEW_BYTES)
+            ),
             Value::Bytes {
                 len: 40,
                 preview_hex: "ab".repeat(32)
             }
         );
-        assert!(matches!(bytea_value("abc"), Value::Unknown { .. }));
+        assert!(matches!(bytea_value("abc", None), Value::Unknown { .. }));
+    }
+
+    #[test]
+    fn bytea_without_limit_keeps_everything() {
+        assert_eq!(
+            bytea_value(&format!("\\x{}", "ab".repeat(40)), None),
+            Value::Bytes {
+                len: 40,
+                preview_hex: "ab".repeat(40)
+            }
+        );
     }
 
     #[test]

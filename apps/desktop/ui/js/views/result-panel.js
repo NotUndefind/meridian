@@ -1,7 +1,7 @@
 // Panneau de résultats d'un onglet de requête : sous-onglets « Résultat n » (grille en lecture seule) et « Messages ».
 // Une seule grille vit à la fois : elle est détruite au changement de sous-onglet ou de résultats.
 
-import { h, fill, toast } from '../ui.js';
+import { h, fill, toast, button } from '../ui.js';
 import { errorMessage } from '../api.js';
 import { createResultModel } from '../result-model.js';
 import { resultTabs, panelMessages } from '../query-run.js';
@@ -16,7 +16,7 @@ const RESULT_COPY_FORMATS = COPY_FORMATS.filter(({ format }) => format !== 'inse
 const MESSAGES = 'messages';
 
 /** Renvoie { el, show(entries, { cancelled }), clear(), copy(e) } ; copy(e) gère ⌘C quand la grille active a le focus (TSV). */
-export function createResultPanel({ onError }) {
+export function createResultPanel({ onError, onExport }) {
   const bar = h('div', { class: 'result-tabs', role: 'tablist' });
   const body = h('div', { class: 'result-body' });
   const el = h('div', { class: 'result-panel' }, bar, body);
@@ -64,7 +64,13 @@ export function createResultPanel({ onError }) {
       'aria-selected': active === key ? 'true' : 'false',
       onClick: () => select(key),
     }, label);
-    fill(bar, tabs.map((t, i) => tab(t.label, i)), tab('Messages', MESSAGES));
+    const exportable = typeof active === 'number' && onExport;
+    fill(bar, tabs.map((t, i) => tab(t.label, i)), tab('Messages', MESSAGES),
+      exportable && h('span', { class: 'ws-toolbar-spacer' }),
+      exportable && button('Exporter…', {
+        size: 'sm', attrs: { title: 'Exporter ce résultat (l\'instruction est relancée)' },
+        onClick: () => onExport(tabs[active].entry.text, tabs[active].label),
+      }));
   }
 
   function select(key) {

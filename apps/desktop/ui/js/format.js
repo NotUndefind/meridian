@@ -4,7 +4,7 @@ const MAX_TEXT = 500;
 const numberFormat = new Intl.NumberFormat('fr-FR');
 
 const truncate = (s) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + '…' : s);
-const plural = (n, word) => `${word}${n > 1 ? 's' : ''}`;
+export const plural = (n, word) => `${word}${n > 1 ? 's' : ''}`;
 
 export function plainText(value) {
   switch (value?.t) {

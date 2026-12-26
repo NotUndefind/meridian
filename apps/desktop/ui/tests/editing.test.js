@@ -236,3 +236,9 @@ test('disconnectNeedsConfirm : au moins un onglet de requête non vide', () => {
   assert.equal(disconnectNeedsConfirm([grid, q(''), q('  \n')]), false);
   assert.equal(disconnectNeedsConfirm([grid, q(''), q(' SELECT 1 ')]), true);
 });
+
+test('shortcut : ⌘1 Données, ⌘2 Structure', () => {
+  assert.equal(shortcut(key('1', { metaKey: true })), 'showData');
+  assert.equal(shortcut(key('2', { metaKey: true })), 'showStructure');
+  assert.equal(shortcut(key('2', { metaKey: true, shiftKey: true })), null);
+});

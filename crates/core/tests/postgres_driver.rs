@@ -7,8 +7,8 @@ use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, Filter, FilterOp, KeyPart, ObjectKind, PageQuery, QueryChannel,
-    RowCount, Sort, TableRef, Value,
+    Assign, Change, ColumnKind, ConstraintKind, ExportSource, Filter, FilterOp, KeyPart,
+    ObjectKind, PageQuery, QueryChannel, RowCount, Sort, TableRef, Value,
 };
 use meridian_core::store::SslMode;
 use serde_json::json;
@@ -17,6 +17,9 @@ use tokio::sync::RwLock;
 /// Le test de reconnexion coupe toutes les connexions « Meridian » : il prend le
 /// verrou en écriture, les autres tests en lecture, pour ne pas se gêner.
 static BACKENDS: RwLock<()> = RwLock::const_new(());
+
+/// Les tests de structure recréent les mêmes tables `s6_*` : un seul à la fois.
+static S6: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn driver() -> PostgresDriver {
     let (cfg, password) = common::pg_config();
@@ -50,12 +53,18 @@ async fn objects_lists_user_schemas_only() {
     let _g = BACKENDS.read().await;
     let objs = driver().await.objects("meridian").await.unwrap();
     let schemas: Vec<_> = objs.iter().map(|s| s.schema.clone().unwrap()).collect();
+    let schemas: Vec<_> = schemas.iter().filter(|s| *s != "s6_copy").collect();
     assert_eq!(schemas, ["billing", "public"]);
-    // Les tables `edit_*` et `q_*` sont créées par les tests d'écriture.
+    // Les tables `edit_*`, `q_*` et `s6_*` sont créées par les autres tests.
     let public: Vec<_> = objs[1]
         .objects
         .iter()
-        .filter(|o| !o.name.starts_with("edit_") && !o.name.starts_with("q_"))
+        .filter(|o| {
+            o.kind != ObjectKind::Function
+                && !o.name.starts_with("edit_")
+                && !o.name.starts_with("q_")
+                && !o.name.starts_with("s6_")
+        })
         .map(|o| (o.name.as_str(), o.kind))
         .collect();
     assert_eq!(
@@ -873,5 +882,505 @@ async fn pg_unpreparable_statement_still_runs() {
     match d.run(&ch("q"), "SELEC 1", 1000).await {
         Err(CoreError::Query(m)) => assert!(m.contains("syntax"), "{m}"),
         other => panic!("attendu Query, obtenu {other:?}"),
+    }
+}
+
+const S6_SETUP: &str = "DROP TABLE IF EXISTS s6_child, s6_parent CASCADE; \
+CREATE TABLE s6_parent (id serial PRIMARY KEY, code text UNIQUE); \
+CREATE TABLE s6_child (a int, b int, total int GENERATED ALWAYS AS (a + b) STORED, pid int, \
+  CONSTRAINT s6_child_pk PRIMARY KEY (a, b), CONSTRAINT s6_pos CHECK (a >= 0), \
+  CONSTRAINT s6_fk FOREIGN KEY (pid) REFERENCES s6_parent(id) ON DELETE SET NULL); \
+CREATE UNIQUE INDEX s6_child_pid_partial ON s6_child(pid) WHERE pid IS NOT NULL;";
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_columns_types_and_defaults() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let d = driver().await;
+    let st = d.structure(&table("public", "tricky")).await.unwrap();
+    let ty = |n: &str| {
+        st.columns
+            .iter()
+            .find(|c| c.name == n)
+            .unwrap()
+            .type_name
+            .clone()
+    };
+    assert_eq!(ty("big"), "numeric(40,10)");
+    assert_eq!(ty("tags"), "text[]");
+    assert_eq!(ty("m"), "mood");
+    assert_eq!(ty("e"), "email");
+    let id = &st.columns[0];
+    assert!(id.primary_key && !id.nullable);
+
+    let parent = d.structure(&table("public", "s6_parent")).await.unwrap();
+    assert!(parent.columns[0]
+        .default
+        .as_deref()
+        .unwrap()
+        .contains("nextval("));
+    let child = d.structure(&table("public", "s6_child")).await.unwrap();
+    let total = child.columns.iter().find(|c| c.name == "total").unwrap();
+    assert!(total.generated.as_deref().unwrap().contains("a + b"));
+    assert!(total.default.is_none());
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_indexes_partial_unique() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let st = driver()
+        .await
+        .structure(&table("public", "s6_child"))
+        .await
+        .unwrap();
+    let partial = st
+        .indexes
+        .iter()
+        .find(|i| i.name == "s6_child_pid_partial")
+        .unwrap();
+    assert!(partial.unique && !partial.primary);
+    assert_eq!(partial.columns, ["pid"]);
+    assert!(partial
+        .predicate
+        .as_deref()
+        .unwrap()
+        .contains("pid IS NOT NULL"));
+    let pk = st.indexes.iter().find(|i| i.name == "s6_child_pk").unwrap();
+    assert!(pk.primary && pk.unique);
+    assert_eq!(pk.columns, ["a", "b"]);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_foreign_key_composite_and_actions() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let st = driver()
+        .await
+        .structure(&table("public", "s6_child"))
+        .await
+        .unwrap();
+    assert_eq!(st.foreign_keys.len(), 1);
+    let fk = &st.foreign_keys[0];
+    assert_eq!(fk.name, "s6_fk");
+    assert_eq!(fk.columns, ["pid"]);
+    assert_eq!(fk.ref_table.schema.as_deref(), Some("public"));
+    assert_eq!(fk.ref_table.name, "s6_parent");
+    assert_eq!(fk.ref_columns, ["id"]);
+    assert_eq!(fk.on_delete, "SET NULL");
+    assert_eq!(fk.on_update, "NO ACTION");
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_constraints() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let st = driver()
+        .await
+        .structure(&table("public", "s6_child"))
+        .await
+        .unwrap();
+    let pos = st.constraints.iter().find(|c| c.name == "s6_pos").unwrap();
+    assert_eq!(pos.kind, ConstraintKind::Check);
+    assert_eq!(pos.definition, "CHECK ((a >= 0))");
+    let pk = st
+        .constraints
+        .iter()
+        .find(|c| c.name == "s6_child_pk")
+        .unwrap();
+    assert_eq!(pk.kind, ConstraintKind::PrimaryKey);
+    assert!(st.constraints.iter().all(|c| c.name != "s6_fk"));
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_ddl_recreates_table() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(S6_SETUP).await;
+    let st = driver()
+        .await
+        .structure(&table("public", "s6_child"))
+        .await
+        .unwrap();
+    assert!(st.ddl.starts_with("CREATE TABLE \"public\".\"s6_child\""));
+    // Le DDL contient la clé étrangère (la table parente n'existe pas dans la copie) :
+    // on retire sa ligne, et on déplace les noms qualifiés vers le schéma de copie.
+    let ddl: String = st
+        .ddl
+        .lines()
+        .filter(|l| !l.contains("FOREIGN KEY"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\"public\".", "\"s6_copy\".")
+        .replace("public.", "s6_copy.");
+    // La virgule finale de la ligne précédant la clé étrangère est à retirer.
+    let ddl = ddl.replace(",\n)", "\n)");
+    common::pg_batch(&format!(
+        "DROP SCHEMA IF EXISTS s6_copy CASCADE; CREATE SCHEMA s6_copy; {ddl}"
+    ))
+    .await;
+    common::pg_batch("DROP SCHEMA s6_copy CASCADE").await;
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_view_matview_partitioned() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let v = d.structure(&table("public", "v_tricky")).await.unwrap();
+    assert!(v.ddl.starts_with("CREATE VIEW"), "{}", v.ddl);
+    assert_eq!(v.columns[0].name, "id");
+    let mv = d.structure(&table("public", "mv")).await.unwrap();
+    assert!(mv.ddl.starts_with("CREATE MATERIALIZED VIEW"), "{}", mv.ddl);
+    let p = d.structure(&table("public", "parted")).await.unwrap();
+    assert!(p.ddl.contains("PARTITION BY RANGE (id)"), "{}", p.ddl);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_other_schema() {
+    let _g = BACKENDS.read().await;
+    let st = driver()
+        .await
+        .structure(&table("billing", "invoices"))
+        .await
+        .unwrap();
+    assert_eq!(st.columns.len(), 1);
+    assert_eq!(st.columns[0].name, "id");
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_structure_unknown_table_is_not_found() {
+    let _g = BACKENDS.read().await;
+    let err = driver()
+        .await
+        .structure(&table("public", "s6_nope"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)), "{err:?}");
+}
+
+fn fns(objs: &[meridian_core::model::SchemaObjects]) -> Vec<(String, Option<String>)> {
+    let public = objs
+        .iter()
+        .find(|s| s.schema.as_deref() == Some("public"))
+        .unwrap();
+    let mut v: Vec<_> = public
+        .objects
+        .iter()
+        .filter(|o| o.kind == ObjectKind::Function && !o.name.starts_with("edit_"))
+        .map(|o| (o.name.clone(), o.detail.clone()))
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_objects_list_functions_with_overloads() {
+    let _g = BACKENDS.read().await;
+    let objs = driver().await.objects("meridian").await.unwrap();
+    assert_eq!(
+        fns(&objs),
+        [
+            ("add_one".to_string(), Some("i integer".to_string())),
+            ("add_one".to_string(), Some("t text".to_string())),
+            ("touch".to_string(), Some(String::new())),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_function_ddl_picks_the_overload() {
+    let _g = BACKENDS.read().await;
+    let ddl = driver()
+        .await
+        .function_ddl(&table("public", "add_one"), Some("t text"))
+        .await
+        .unwrap();
+    assert!(
+        ddl.contains("CREATE OR REPLACE FUNCTION public.add_one(t text)"),
+        "{ddl}"
+    );
+    assert!(ddl.contains("RETURNS text"), "{ddl}");
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_function_ddl_procedure() {
+    let _g = BACKENDS.read().await;
+    let ddl = driver()
+        .await
+        .function_ddl(&table("public", "touch"), Some(""))
+        .await
+        .unwrap();
+    assert!(
+        ddl.contains("CREATE OR REPLACE PROCEDURE public.touch()"),
+        "{ddl}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_function_ddl_unknown_is_error() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    for detail in ["x date", "((("] {
+        let err = d
+            .function_ddl(&table("public", "add_one"), Some(detail))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::NotFound(_)), "{detail}: {err:?}");
+    }
+}
+
+fn export_channel(id: &str) -> QueryChannel {
+    QueryChannel {
+        id: id.into(),
+        database: None,
+    }
+}
+
+fn export_table(t: TableRef, sort: Vec<Sort>, filters: Vec<Filter>) -> ExportSource {
+    ExportSource::Table {
+        table: t,
+        sort,
+        filters,
+    }
+}
+
+fn export_query(sql: &str) -> ExportSource {
+    ExportSource::Query {
+        database: None,
+        sql: sql.into(),
+    }
+}
+
+fn sort_by(column: &str, descending: bool) -> Vec<Sort> {
+    vec![Sort {
+        column: column.into(),
+        descending,
+    }]
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_big_table_streams() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let src = export_table(table("public", "big"), vec![], vec![]);
+    // Délai large : un build de debug convertit 1,2 M lignes bien plus lentement.
+    let (rows, max_batch, sent) = tokio::time::timeout(
+        Duration::from_secs(600),
+        common::count_export(&d, &export_channel("e-big"), &src),
+    )
+    .await
+    .expect("export trop lent");
+    assert_eq!(rows, 1_200_000);
+    assert_eq!(sent, 1_200_000);
+    assert_eq!(max_batch, 500);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_values_match_page() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let page = d.page(&by_id(table("public", "tricky"))).await.unwrap();
+    let src = export_table(table("public", "tricky"), sort_by("id", false), vec![]);
+    let (columns, rows, _) = common::collect(&d, &export_channel("e-values"), &src).await;
+    assert_eq!(columns, page.columns);
+    assert_eq!(rows.len(), page.rows.len());
+    for (i, (got, want)) in rows[0].iter().zip(&page.rows[0]).enumerate() {
+        if !matches!(want, Value::Bytes { .. }) {
+            assert_eq!(got, want, "colonne {}", columns[i].name);
+        }
+    }
+    let cell = |name: &str| &rows[0][columns.iter().position(|c| c.name == name).unwrap()];
+    assert_eq!(cell("f"), &Value::Decimal("NaN".into()));
+    assert!(matches!(cell("iv"), Value::Unknown { type_name, .. } if type_name == "interval"));
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_bytea_complete() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let src = export_table(
+        table("public", "tricky"),
+        vec![],
+        vec![filter("id", FilterOp::Eq, "2")],
+    );
+    let (columns, rows, _) = common::collect(&d, &export_channel("e-bytea"), &src).await;
+    let b = columns.iter().position(|c| c.name == "b").unwrap();
+    match &rows[0][b] {
+        Value::Bytes { len, preview_hex } => {
+            assert_eq!(*len, 5_000_000);
+            assert_eq!(preview_hex.len(), 10_000_000);
+            assert!(preview_hex.starts_with("abab"));
+        }
+        v => panic!("attendu Bytes, obtenu {v:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_query_source_full_bytea() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let ch = export_channel("e-query");
+    let (columns, rows, _) =
+        common::collect(&d, &ch, &export_query("SELECT b FROM tricky WHERE id = 1")).await;
+    assert_eq!(columns[0].name, "b");
+    assert_eq!(
+        rows,
+        [vec![Value::Bytes {
+            len: 2,
+            preview_hex: "00ff".into()
+        }]]
+    );
+    // Au-delà des 32 octets de l'aperçu des résultats SQL : valeur entière.
+    let (_, rows, _) =
+        common::collect(&d, &ch, &export_query("SELECT b FROM tricky WHERE id = 2")).await;
+    assert!(
+        matches!(&rows[0][0], Value::Bytes { len: 5_000_000, preview_hex } if preview_hex.len() == 10_000_000)
+    );
+    let err = d
+        .export(
+            &ch,
+            &export_query("SET search_path = public"),
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Query(m) if m.contains("rien à exporter")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_query_refuses_writes() {
+    // L'export relance l'instruction : un DELETE … RETURNING effacerait une seconde fois.
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(
+        "DROP TABLE IF EXISTS s6_ro; CREATE TABLE s6_ro (id int); \
+         INSERT INTO s6_ro SELECT generate_series(1, 10)",
+    )
+    .await;
+    let d = driver().await;
+    let ch = export_channel("e-ro");
+    for sql in [
+        "DELETE FROM s6_ro WHERE id <= 5 RETURNING id",
+        "WITH gone AS (DELETE FROM s6_ro RETURNING id) SELECT * FROM gone",
+        "INSERT INTO s6_ro VALUES (99) RETURNING id",
+    ] {
+        // Récepteur gardé : `Columns` part avant l'exécution.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let err = d.export(&ch, &export_query(sql), tx).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Query(m) if m.contains("seules les lectures")),
+            "{sql} : {err:?}"
+        );
+    }
+    // Rien n'a changé, et le canal sert encore (transaction refermée).
+    let (_, rows, _) = common::collect(
+        &d,
+        &ch,
+        &export_query("SELECT count(*)::int, max(id) FROM s6_ro"),
+    )
+    .await;
+    assert_eq!(rows, [vec![Value::Int(10), Value::Int(10)]]);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_dates_edge_values() {
+    let _g = BACKENDS.read().await;
+    let _s = S6.lock().await;
+    common::pg_batch(
+        "DROP TABLE IF EXISTS s6_dates; \
+         CREATE TABLE s6_dates (d date, ts timestamp, tz timestamptz, t time); \
+         INSERT INTO s6_dates VALUES ('infinity', 'infinity', '-infinity', '24:00:00'), \
+           ('0001-01-01 BC', '0001-01-01 00:00:00 BC', NULL, '00:00:00')",
+    )
+    .await;
+    let d = driver().await;
+    let mut q = by_id(table("public", "s6_dates"));
+    q.sort = sort_by("t", false);
+    let page = d.page(&q).await.unwrap();
+    let src = export_table(table("public", "s6_dates"), sort_by("t", false), vec![]);
+    let (columns, rows, _) = common::collect(&d, &export_channel("e-dates"), &src).await;
+    assert_eq!(columns, page.columns);
+    assert_eq!(rows, page.rows);
+    assert_eq!(rows.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_filters_and_sort() {
+    let _g = BACKENDS.read().await;
+    let d = driver().await;
+    let src = export_table(
+        table("public", "tricky"),
+        vec![],
+        vec![filter("id", FilterOp::Eq, "1")],
+    );
+    let (_, rows, _) = common::collect(&d, &export_channel("e-filter"), &src).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], Value::Int(1));
+    let src = export_table(
+        table("public", "big"),
+        sort_by("id", true),
+        vec![filter("id", FilterOp::Le, "3")],
+    );
+    let (_, rows, _) = common::collect(&d, &export_channel("e-sort"), &src).await;
+    assert_eq!(
+        rows,
+        [
+            vec![Value::Int(3)],
+            vec![Value::Int(2)],
+            vec![Value::Int(1)]
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "docker"]
+async fn pg_export_cancel() {
+    let _g = BACKENDS.read().await;
+    let d = std::sync::Arc::new(driver().await);
+    let big = || export_table(table("public", "big"), vec![], vec![]);
+    let one = export_query("SELECT 1");
+    for drop_receiver in [false, true] {
+        let (outcome, received, elapsed) = common::stop_export_after_first_batch(
+            std::sync::Arc::clone(&d),
+            "e-cancel",
+            None,
+            big(),
+            drop_receiver,
+        )
+        .await;
+        assert!(matches!(outcome, Err(CoreError::Cancelled)), "{outcome:?}");
+        assert!(received < 1_200_000, "{received}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        // Le même canal sert encore, un nouveau aussi.
+        let (_, rows, _) = common::collect(&*d, &export_channel("e-cancel"), &one).await;
+        assert_eq!(rows, [vec![Value::Int(1)]], "{drop_receiver}");
+        let (_, rows, _) = common::collect(&*d, &export_channel("e-cancel-next"), &one).await;
+        assert_eq!(rows, [vec![Value::Int(1)]], "{drop_receiver}");
     }
 }

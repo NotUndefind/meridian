@@ -1,5 +1,7 @@
 //! Conversion des valeurs MySQL / MariaDB en [`Value`].
 
+use std::fmt::Write;
+
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::{Column, Value as My};
 
@@ -7,8 +9,8 @@ use crate::model::{ColumnKind, Value};
 
 /// Jeu de caractères `binary` : données brutes, pas du texte.
 const BINARY_CHARSET: u16 = 63;
-/// Octets montrés par l'aperçu d'une valeur binaire.
-const PREVIEW_BYTES: usize = 32;
+/// Octets montrés par l'aperçu d'une valeur binaire d'un résultat SQL.
+pub(super) const PREVIEW_BYTES: usize = 32;
 
 /// Vrai pour les colonnes lues en aperçu (taille + premiers octets) :
 /// chaînes et BLOB de jeu `binary`, BIT, GEOMETRY.
@@ -159,21 +161,30 @@ pub(super) fn parse_enum_values(column_type: &str) -> Vec<String> {
     values
 }
 
-/// Aperçu d'une valeur binaire : taille totale et premiers octets en hexadécimal.
-pub(super) fn bytes_preview(len: usize, prefix: &[u8]) -> Value {
+/// Valeur binaire : taille totale et hexadécimal des `preview_bytes` premiers octets
+/// (`None` : tous).
+fn bytes_value(bytes: &[u8], preview_bytes: Option<usize>) -> Value {
+    let shown = preview_bytes.map_or(bytes, |n| &bytes[..bytes.len().min(n)]);
+    let mut preview_hex = String::with_capacity(shown.len() * 2);
+    for b in shown {
+        // Écrire dans une `String` n'échoue jamais.
+        let _ = write!(preview_hex, "{b:02x}");
+    }
     Value::Bytes {
-        len,
-        preview_hex: prefix
-            .iter()
-            .take(PREVIEW_BYTES)
-            .map(|b| format!("{b:02x}"))
-            .collect(),
+        len: bytes.len(),
+        preview_hex,
     }
 }
 
 /// Convertit une valeur lue (protocole binaire, ou texte en repli) ; n'échoue
-/// jamais (repli sur `Value::Unknown`).
+/// jamais (repli sur `Value::Unknown`). Une valeur binaire n'est qu'un aperçu.
 pub fn mysql_to_value(col: &Column, v: My) -> Value {
+    convert(col, v, Some(PREVIEW_BYTES))
+}
+
+/// Comme [`mysql_to_value`] ; `preview_bytes` : octets gardés d'une valeur binaire
+/// (`None` : tous, pour l'export).
+pub(super) fn convert(col: &Column, v: My, preview_bytes: Option<usize>) -> Value {
     use ColumnType::*;
     let ty = col.column_type();
     match v {
@@ -199,7 +210,7 @@ pub fn mysql_to_value(col: &Column, v: My) -> Value {
             u64::from(days) * 24 + u64::from(h),
             fraction(us, col.decimals())
         )),
-        My::Bytes(b) => from_bytes(col, b),
+        My::Bytes(b) => from_bytes(col, b, preview_bytes),
     }
 }
 
@@ -219,11 +230,11 @@ fn fraction(us: u32, decimals: u8) -> String {
     format!(".{}", &full[..digits])
 }
 
-fn from_bytes(col: &Column, b: Vec<u8>) -> Value {
+fn from_bytes(col: &Column, b: Vec<u8>, preview_bytes: Option<usize>) -> Value {
     use ColumnType::*;
     let ty = col.column_type();
     if is_binary(col) {
-        return bytes_preview(b.len(), &b);
+        return bytes_value(&b, preview_bytes);
     }
     let text = match String::from_utf8(b) {
         Ok(text) => text,
@@ -402,6 +413,13 @@ mod tests {
             Value::Bytes {
                 len: 40,
                 preview_hex: "ab".repeat(32)
+            }
+        );
+        assert_eq!(
+            convert(&b, My::Bytes(vec![0xab; 40]), None),
+            Value::Bytes {
+                len: 40,
+                preview_hex: "ab".repeat(40)
             }
         );
         let text = Column::new(ColumnType::MYSQL_TYPE_BLOB).with_character_set(UTF8MB4);

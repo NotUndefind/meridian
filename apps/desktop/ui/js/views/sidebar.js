@@ -3,9 +3,10 @@
 import { h, fill } from '../ui.js';
 import { icon } from '../icons.js';
 import { foldText } from '../format.js';
-import { groupObjects } from '../sidebar-model.js';
+import { groupObjects, functionLabel } from '../sidebar-model.js';
+import { settingsButton } from './settings-sheet.js';
 
-const KIND_ICON = { table: 'table', view: 'eye' };
+const KIND_ICON = { table: 'table', view: 'eye', function: 'square-function' };
 
 /**
  * objects : [{ schema, name, kind, key }]. Callbacks : onOpen(object), onDisconnect(), onSelectDatabase(name).
@@ -29,7 +30,8 @@ export function createSidebar({ connection, onOpen, onDisconnect, onSelectDataba
   const nav = h('nav', { class: 'nav', 'aria-label': 'Objets de la base' }, h('p', { class: 'nav-hint' }, 'Chargement…'));
 
   const el = h('aside', { class: 'sidebar' },
-    h('div', { class: 'titlebar titlebar--sidebar', 'data-tauri-drag-region': true }),
+    h('div', { class: 'titlebar titlebar--sidebar', 'data-tauri-drag-region': true },
+      h('span', { class: 'topbar-spacer', 'data-tauri-drag-region': true }), settingsButton()),
     h('div', { class: 'ws-conn' },
       h('span', { class: 'nav-icon' }, icon('database')),
       h('span', { class: 'ws-conn-name', title: connection.file || connection.name }, connection.name),
@@ -40,10 +42,11 @@ export function createSidebar({ connection, onOpen, onDisconnect, onSelectDataba
     nav);
 
   const item = (o) => h('a', {
-    href: '#', class: `nav-item${o.key === activeKey ? ' is-active' : ''}`, title: o.name,
+    href: '#', class: `nav-item${o.key === activeKey ? ' is-active' : ''}`, title: functionLabel(o),
     'aria-current': o.key === activeKey ? 'page' : null,
     onClick: (e) => { e.preventDefault(); onOpen(o); },
-  }, h('span', { class: 'nav-icon' }, icon(KIND_ICON[o.kind] || 'table', 15)), h('span', { class: 'nav-label' }, o.name));
+  }, h('span', { class: 'nav-icon' }, icon(KIND_ICON[o.kind] || 'table', 15)), h('span', { class: 'nav-label' }, functionLabel(o)),
+  o.kind === 'function' && o.detail === 'PROCEDURE' ? h('span', { class: 'nav-tag' }, 'procédure') : null);
 
   function render() {
     const sections = groupObjects(objects, query)

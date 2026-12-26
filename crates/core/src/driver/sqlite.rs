@@ -1,3 +1,5 @@
+mod export;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,8 +12,9 @@ use rusqlite::{Batch, Connection, ErrorCode, InterruptHandle, OpenFlags, Stateme
 use super::{row_gone_error, Driver};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, QueryChannel,
-    QueryResult, RowCount, SchemaObjects, TableRef, Value,
+    Change, Column, ColumnInfo, ColumnKind, ConstraintInfo, ConstraintKind, DbObject, ExportBatch,
+    ExportSource, Filter, ForeignKeyInfo, IndexInfo, ObjectKind, Page, PageQuery, QueryChannel,
+    QueryResult, RowCount, SchemaObjects, TableRef, TableStructure, Value,
 };
 use crate::sql::{build_change, count_rows, select_page, Dialect, Sqlite};
 
@@ -148,6 +151,403 @@ fn query_err(e: rusqlite::Error) -> CoreError {
     CoreError::Query(e.to_string())
 }
 
+/// Lignes d'un PRAGMA, extraites par `f`.
+fn pragma_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql).map_err(query_err)?;
+    let rows = stmt
+        .query_map([], f)
+        .map_err(query_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(query_err)?;
+    Ok(rows)
+}
+
+fn read_structure(conn: &Connection, t: &TableRef) -> Result<TableStructure> {
+    let schema = t.schema.clone().unwrap_or_else(|| "main".into());
+    let qs = Sqlite.quote_ident(&schema);
+    let qn = Sqlite.quote_ident(&t.name);
+    let found: Option<(String, Option<String>)> = conn
+        .query_row(
+            &format!("SELECT type, sql FROM {qs}.sqlite_schema WHERE name = ?1 AND type IN ('table', 'view')"),
+            [&t.name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(e),
+        })
+        .map_err(query_err)?;
+    let Some((kind, table_sql)) = found else {
+        return Err(CoreError::NotFound(format!(
+            "Table introuvable : {}",
+            t.name
+        )));
+    };
+    let table_sql = table_sql.unwrap_or_default();
+    let is_view = kind == "view";
+
+    // (name, type, notnull, default, pk, hidden)
+    let raw = pragma_rows(conn, &format!("PRAGMA {qs}.table_xinfo({qn})"), |r| {
+        Ok((
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)? != 0,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+        ))
+    })?;
+    let defs = column_defs(&table_sql);
+    let columns: Vec<ColumnInfo> = raw
+        .iter()
+        .filter(|c| c.5 != 1)
+        .map(|(name, ty, notnull, default, pk, hidden)| ColumnInfo {
+            name: name.clone(),
+            type_name: ty.clone(),
+            nullable: !notnull,
+            default: default.clone(),
+            primary_key: *pk > 0,
+            generated: if *hidden == 2 || *hidden == 3 {
+                defs.iter()
+                    .find(|d| def_name(d).eq_ignore_ascii_case(name))
+                    .and_then(|d| generated_expr(d))
+            } else {
+                None
+            },
+        })
+        .collect();
+
+    let mut ddl = format!("{table_sql};");
+    if is_view {
+        return Ok(TableStructure {
+            columns,
+            indexes: vec![],
+            foreign_keys: vec![],
+            constraints: vec![],
+            ddl,
+        });
+    }
+
+    let mut indexes = Vec::new();
+    let mut constraints = Vec::new();
+    let listed = pragma_rows(conn, &format!("PRAGMA {qs}.index_list({qn})"), |r| {
+        Ok((
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)? != 0,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut pk_index_name = None;
+    for (name, unique, origin) in listed {
+        let mut cols = pragma_rows(
+            conn,
+            &format!("PRAGMA {qs}.index_info({})", Sqlite.quote_ident(&name)),
+            |r| r.get::<_, Option<String>>(2),
+        )?;
+        let index_sql: Option<String> = conn
+            .query_row(
+                &format!("SELECT sql FROM {qs}.sqlite_schema WHERE type = 'index' AND name = ?1"),
+                [&name],
+                |r| r.get(0),
+            )
+            .or_else(|e| match e {
+                // Index implicite (clé primaire WITHOUT ROWID) : absent de sqlite_schema.
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
+            .map_err(query_err)?;
+        let mut names: Vec<String> = cols.drain(..).map(|c| c.unwrap_or_default()).collect();
+        if names.iter().any(String::is_empty) {
+            if let Some(exprs) = index_sql.as_deref().and_then(index_exprs) {
+                if exprs.len() == names.len() {
+                    names = exprs;
+                }
+            }
+        }
+        if origin == "u" {
+            constraints.push(ConstraintInfo {
+                name: name.clone(),
+                kind: ConstraintKind::Unique,
+                definition: format!("UNIQUE ({})", names.join(", ")),
+            });
+        }
+        if origin == "pk" {
+            pk_index_name = Some(name.clone());
+        }
+        let predicate = index_sql.as_deref().and_then(index_predicate);
+        if let Some(sql) = index_sql {
+            ddl.push_str(&format!("\n\n{sql};"));
+        }
+        indexes.push(IndexInfo {
+            name,
+            columns: names,
+            unique,
+            primary: origin == "pk",
+            predicate,
+        });
+    }
+    let mut pks: Vec<(i64, &str)> = raw
+        .iter()
+        .filter(|c| c.4 > 0)
+        .map(|c| (c.4, c.0.as_str()))
+        .collect();
+    pks.sort_by_key(|(pk, _)| *pk);
+    if !pks.is_empty() {
+        let cols: Vec<&str> = pks.iter().map(|(_, n)| *n).collect();
+        constraints.insert(
+            0,
+            ConstraintInfo {
+                name: pk_index_name.unwrap_or_else(|| format!("{}_pkey", t.name)),
+                kind: ConstraintKind::PrimaryKey,
+                definition: format!("PRIMARY KEY ({})", cols.join(", ")),
+            },
+        );
+    }
+
+    // (id, seq, table, from, to, on_update, on_delete)
+    let fk_rows = pragma_rows(conn, &format!("PRAGMA {qs}.foreign_key_list({qn})"), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    })?;
+    let mut foreign_keys: Vec<(i64, ForeignKeyInfo)> = Vec::new();
+    for (id, _seq, table, from, to, on_update, on_delete) in fk_rows {
+        let to = match to {
+            Some(to) => to,
+            // Cible implicite : colonne(s) de clé primaire de la table référencée.
+            None => {
+                let existing = foreign_keys
+                    .iter()
+                    .find(|(i, _)| *i == id)
+                    .map(|(_, f)| f.ref_columns.len())
+                    .unwrap_or(0);
+                let mut pk = pragma_rows(
+                    conn,
+                    &format!("PRAGMA {qs}.table_info({})", Sqlite.quote_ident(&table)),
+                    |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)),
+                )?;
+                pk.retain(|(p, _)| *p > 0);
+                pk.sort_by_key(|(p, _)| *p);
+                pk.into_iter()
+                    .nth(existing)
+                    .map(|(_, n)| n)
+                    .unwrap_or_default()
+            }
+        };
+        match foreign_keys.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, fk)) => {
+                fk.columns.push(from);
+                fk.ref_columns.push(to);
+            }
+            None => foreign_keys.push((
+                id,
+                ForeignKeyInfo {
+                    name: String::new(),
+                    columns: vec![from],
+                    ref_table: TableRef {
+                        database: None,
+                        schema: Some(schema.clone()),
+                        name: table,
+                    },
+                    ref_columns: vec![to],
+                    on_update,
+                    on_delete,
+                },
+            )),
+        }
+    }
+    let foreign_keys = foreign_keys
+        .into_iter()
+        .map(|(_, mut fk)| {
+            fk.name = format!("{}_{}_fkey", t.name, fk.columns.join("_"));
+            fk
+        })
+        .collect();
+
+    Ok(TableStructure {
+        columns,
+        indexes,
+        foreign_keys,
+        constraints,
+        ddl,
+    })
+}
+
+/// Caractères de code de `s` avec leur position : ignore chaînes, identifiants
+/// entre guillemets ou crochets, et commentaires (`--`, `/* */`).
+fn code_chars(s: &str) -> Vec<(usize, char)> {
+    let mut out = Vec::new();
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        match c {
+            '\'' | '"' | '`' | '[' => {
+                let end = if c == '[' { ']' } else { c };
+                for (_, d) in it.by_ref() {
+                    if d == end {
+                        break;
+                    }
+                }
+            }
+            '-' if matches!(it.peek(), Some((_, '-'))) => {
+                for (_, d) in it.by_ref() {
+                    if d == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if matches!(it.peek(), Some((_, '*'))) => {
+                it.next();
+                let mut prev = ' ';
+                for (_, d) in it.by_ref() {
+                    if prev == '*' && d == '/' {
+                        break;
+                    }
+                    prev = d;
+                }
+            }
+            _ => out.push((i, c)),
+        }
+    }
+    out
+}
+
+/// Position de la première parenthèse ouvrante de code.
+fn find_open_paren(s: &str) -> Option<usize> {
+    code_chars(s)
+        .into_iter()
+        .find(|(_, c)| *c == '(')
+        .map(|(i, _)| i)
+}
+
+/// Index du `)` qui ferme la parenthèse ouverte à `open`.
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in code_chars(&s[open..]) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Découpe `s` aux virgules de premier niveau.
+fn split_top_level(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    for (i, c) in code_chars(s) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+/// Retire les espaces et commentaires en tête de `s`.
+fn skip_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with("--") {
+            s = s.find('\n').map_or("", |i| &s[i + 1..]);
+        } else if s.starts_with("/*") {
+            s = s.find("*/").map_or("", |i| &s[i + 2..]);
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Définitions de colonnes (et contraintes de table) d'un `CREATE TABLE`.
+fn column_defs(create_sql: &str) -> Vec<&str> {
+    match find_open_paren(create_sql) {
+        Some(open) => match matching_paren(create_sql, open) {
+            Some(close) => split_top_level(&create_sql[open + 1..close])
+                .into_iter()
+                .map(skip_comments)
+                .collect(),
+            None => vec![],
+        },
+        None => vec![],
+    }
+}
+
+/// Nom de colonne en tête d'une définition, sans guillemets.
+fn def_name(def: &str) -> &str {
+    let def = def.trim_start();
+    match def.chars().next() {
+        Some(q @ ('"' | '`')) => def[1..].split(q).next().unwrap_or(""),
+        Some('[') => def[1..].split(']').next().unwrap_or(""),
+        _ => def
+            .split(|c: char| c.is_whitespace() || c == '(')
+            .next()
+            .unwrap_or(""),
+    }
+}
+
+/// Expression `AS (…)` d'une définition de colonne générée.
+fn generated_expr(def: &str) -> Option<String> {
+    let lower = def.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(p) = lower[from..].find("as") {
+        let at = from + p;
+        let before_ok = at == 0 || !lower.as_bytes()[at - 1].is_ascii_alphanumeric();
+        let rest = def[at + 2..].trim_start();
+        if before_ok && rest.starts_with('(') {
+            let open = def.len() - rest.len();
+            let close = matching_paren(def, open)?;
+            return Some(def[open + 1..close].trim().to_string());
+        }
+        from = at + 2;
+    }
+    None
+}
+
+/// Colonnes ou expressions d'un `CREATE INDEX`, d'après son texte.
+fn index_exprs(sql: &str) -> Option<Vec<String>> {
+    let open = find_open_paren(sql)?;
+    let close = matching_paren(sql, open)?;
+    Some(
+        split_top_level(&sql[open + 1..close])
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    )
+}
+
+/// Texte après `WHERE` d'un index partiel.
+fn index_predicate(sql: &str) -> Option<String> {
+    let open = find_open_paren(sql)?;
+    let close = matching_paren(sql, open)?;
+    let rest = skip_comments(&sql[close + 1..]);
+    let head = rest.get(..5)?;
+    head.eq_ignore_ascii_case("where")
+        .then(|| rest[5..].trim().trim_end_matches(';').trim().to_string())
+}
+
 #[async_trait]
 impl Driver for SqliteDriver {
     fn dialect(&self) -> &dyn Dialect {
@@ -182,6 +582,7 @@ impl Driver for SqliteDriver {
                     Ok(DbObject {
                         name: r.get(0)?,
                         kind,
+                        detail: None,
                     })
                 })
                 .map_err(query_err)?
@@ -201,21 +602,7 @@ impl Driver for SqliteDriver {
         let params = built.params;
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&built.sql).map_err(query_err)?;
-            let columns: Vec<Column> = stmt
-                .columns()
-                .iter()
-                .map(|c| {
-                    let type_name = c.decl_type().unwrap_or("").to_string();
-                    let lower = type_name.to_lowercase();
-                    Column {
-                        name: c.name().to_string(),
-                        editable: !lower.contains("blob"),
-                        kind: sqlite_kind(&lower),
-                        enum_values: vec![],
-                        type_name,
-                    }
-                })
-                .collect();
+            let columns = table_columns(&stmt);
             let types: Vec<String> = columns.iter().map(|c| c.type_name.to_lowercase()).collect();
             let mut rows = Vec::new();
             let mut cursor = stmt
@@ -278,6 +665,17 @@ impl Driver for SqliteDriver {
         .await
     }
 
+    async fn structure(&self, t: &TableRef) -> Result<TableStructure> {
+        let t = t.clone();
+        self.with_conn(move |conn| read_structure(conn, &t)).await
+    }
+
+    async fn function_ddl(&self, _f: &TableRef, _detail: Option<&str>) -> Result<String> {
+        Err(CoreError::Unsupported(
+            "SQLite n'a pas de fonctions stockées.".into(),
+        ))
+    }
+
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
@@ -311,20 +709,7 @@ impl Driver for SqliteDriver {
         let sql = sql.to_string();
         run_blocking(&channel.conn, move |conn| {
             let mut stmt = prepare_single(conn, &sql)?;
-            let columns: Vec<Column> = stmt
-                .columns()
-                .iter()
-                .map(|c| {
-                    let type_name = c.decl_type().unwrap_or("").to_string();
-                    Column {
-                        name: c.name().to_string(),
-                        editable: false,
-                        kind: sqlite_kind(&type_name.to_lowercase()),
-                        enum_values: vec![],
-                        type_name,
-                    }
-                })
-                .collect();
+            let columns = result_columns(&stmt);
             let started = Instant::now();
             if columns.is_empty() {
                 // `total_changes` plutôt que `changes()` : ce dernier garde la
@@ -388,6 +773,52 @@ impl Driver for SqliteDriver {
             channel.interrupt.interrupt();
         }
     }
+
+    async fn export(
+        &self,
+        ch: &QueryChannel,
+        src: &ExportSource,
+        tx: tokio::sync::mpsc::Sender<ExportBatch>,
+    ) -> Result<u64> {
+        let channel = self.channel(&ch.id).await?;
+        let src = src.clone();
+        run_blocking(&channel.conn, move |conn| export::stream(conn, &src, &tx)).await
+    }
+}
+
+/// Colonnes d'une lecture de table (`page`, export) : un BLOB n'est pas modifiable.
+fn table_columns(stmt: &Statement<'_>) -> Vec<Column> {
+    stmt.columns()
+        .iter()
+        .map(|c| {
+            let type_name = c.decl_type().unwrap_or("").to_string();
+            let lower = type_name.to_lowercase();
+            Column {
+                name: c.name().to_string(),
+                editable: !lower.contains("blob"),
+                kind: sqlite_kind(&lower),
+                enum_values: vec![],
+                type_name,
+            }
+        })
+        .collect()
+}
+
+/// Colonnes du résultat d'une instruction libre : jamais modifiables.
+fn result_columns(stmt: &Statement<'_>) -> Vec<Column> {
+    stmt.columns()
+        .iter()
+        .map(|c| {
+            let type_name = c.decl_type().unwrap_or("").to_string();
+            Column {
+                name: c.name().to_string(),
+                editable: false,
+                kind: sqlite_kind(&type_name.to_lowercase()),
+                enum_values: vec![],
+                type_name,
+            }
+        })
+        .collect()
 }
 
 /// Prépare la seule instruction de `sql`. `prepare` ne compile que la première
@@ -424,8 +855,19 @@ fn run_err(e: rusqlite::Error) -> CoreError {
     }
 }
 
-/// `declared` est le type déclaré de la colonne, en minuscules.
+/// `declared` est le type déclaré de la colonne, en minuscules. Un BLOB n'est
+/// qu'aperçu (`PREVIEW_BYTES` premiers octets).
 fn convert(v: ValueRef<'_>, declared: &str) -> Value {
+    convert_blob_limited(v, declared, PREVIEW_BYTES)
+}
+
+/// Comme [`convert`], mais un BLOB porte son hexadécimal complet (export).
+fn convert_full(v: ValueRef<'_>, declared: &str) -> Value {
+    convert_blob_limited(v, declared, usize::MAX)
+}
+
+/// Un BLOB garde au plus `max_bytes` octets dans `preview_hex`.
+fn convert_blob_limited(v: ValueRef<'_>, declared: &str, max_bytes: usize) -> Value {
     match v {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) if declared == "bool" || declared == "boolean" => Value::Bool(i != 0),
@@ -440,13 +882,19 @@ fn convert(v: ValueRef<'_>, declared: &str) -> Value {
         },
         ValueRef::Blob(bytes) => Value::Bytes {
             len: bytes.len(),
-            preview_hex: bytes
-                .iter()
-                .take(PREVIEW_BYTES)
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            preview_hex: hex_lower(&bytes[..bytes.len().min(max_bytes)]),
         },
     }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
 }
 
 /// Famille d'une colonne selon son type déclaré (règles d'affinité SQLite,

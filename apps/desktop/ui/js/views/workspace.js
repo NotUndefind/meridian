@@ -9,6 +9,7 @@ import { h, fill, toast, button } from '../ui.js';
 import { loadIcons } from '../icons.js';
 import { createTabs } from '../tabs-model.js';
 import { createGridModel } from '../grid-model.js';
+import { getSettings } from './settings-sheet.js';
 import { createSidebar } from './sidebar.js';
 import { createTabBar } from './tabs.js';
 import { createGrid } from './grid.js';
@@ -25,8 +26,12 @@ import {
 } from '../editing.js';
 import { confirmDiscard, confirmCloseQuery, confirmDisconnect } from './confirm-sheet.js';
 import { createQueryTab } from './query-tab.js';
+import { createDdlTab } from './ddl-tab.js';
+import { createStructureView } from './structure-view.js';
+import { startExport } from './export-sheet.js';
+import { tableExportSource } from '../export-model.js';
 import { createStatusbar } from './statusbar.js';
-import { pickDatabase } from '../sidebar-model.js';
+import { pickDatabase, functionKey, functionLabel } from '../sidebar-model.js';
 import { createErrorGate } from '../error-gate.js';
 
 /** Monte l'espace de travail dans `root`. onDisconnect() est appelé après la déconnexion. Renvoie { destroy }. */
@@ -42,7 +47,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   let queryCount = 0;
   let closing = false; // déconnexion en cours : plus aucune entrée n'est créée
 
-  const sidebar = createSidebar({ connection, onOpen: (o) => tabs.open({ key: o.key, title: o.name, kind: o.kind }), onDisconnect: disconnect, onSelectDatabase: (db) => loadObjects(db) });
+  const sidebar = createSidebar({ connection, onOpen: (o) => tabs.open({ key: o.key, title: functionLabel(o), kind: o.kind }), onDisconnect: disconnect, onSelectDatabase: (db) => loadObjects(db) });
   const tabBar = createTabBar({ onActivate: (key) => tabs.activate(key), onClose: (key) => closeTab(key), onNewQuery: () => openQuery() });
   const activeEntry = () => (tabs.active ? grids.get(tabs.active.key) : undefined);
   const statusbar = createStatusbar({
@@ -79,6 +84,15 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       grids.set(tab.key, entry);
       return entry;
     }
+    if (tab.kind === 'function') {
+      const o = objects.get(tab.key);
+      const entry = createDdlTab({
+        sessionId, fn: { database: o.database, schema: o.schema, name: o.name }, detail: o.detail ?? null,
+      });
+      stage.append(entry.el);
+      grids.set(tab.key, entry);
+      return entry;
+    }
     return gridFor(tab);
   }
 
@@ -86,6 +100,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     const o = objects.get(tab.key);
     const table = { database: o.database, schema: o.schema, name: o.name };
     const model = createGridModel({
+      pageSize: getSettings().page_size,
       fetchPage: (offset, limit, sort, filters) => api.getPage(sessionId, { table, sort, filters, offset, limit }),
       fetchCount: (filters) => api.countRows(sessionId, table, filters),
       onError: showError,
@@ -178,13 +193,48 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     const offModel = model.onChange(() => { ensureDraft(); selectFirstRow(); refreshInspector(); });
     const offSelection = selection.onChange(refreshInspector);
 
+    // Segment « Données | Structure » ; la structure est chargée au premier affichage puis gardée.
+    entry.structure = createStructureView({ load: () => api.getStructure(sessionId, table) });
+    entry.mode = 'data';
+    const modeButtons = [['data', 'Données'], ['structure', 'Structure']].map(([mode, label]) => h('button', {
+      type: 'button', class: 'seg-btn', role: 'radio', 'aria-checked': String(mode === 'data'),
+      title: `${label} (⌘${mode === 'data' ? 1 : 2})`, onClick: () => setMode(entry, mode),
+    }, label));
+    const exportButton = button('Exporter…', {
+      size: 'sm', attrs: { title: 'Exporter la table avec le tri et les filtres appliqués' },
+      onClick: () => startExport({
+        sessionId, name: table.name, source: tableExportSource(table, model.sort, model.filters, model.columns),
+      }),
+    });
+    const dataTools = [addButton, filterButton, exportButton]; // masqués en mode Structure
+    const dataToolsRight = [inspectorButton];
+    const filterWrap = h('div', null, entry.filterBar.el);
+    const dataBody = h('div', { class: 'ws-tab-body' }, entry.grid.el, entry.inspector.el);
+    entry.structure.el.hidden = true;
+    entry.structure.actions.hidden = true;
+    entry.setMode = (mode) => {
+      entry.mode = mode;
+      const data = mode === 'data';
+      modeButtons.forEach((b, i) => b.setAttribute('aria-checked', String(i === (data ? 0 : 1))));
+      for (const b of [...dataTools, ...dataToolsRight]) b.hidden = !data;
+      filterWrap.hidden = !data;
+      dataBody.hidden = !data;
+      entry.structure.el.hidden = data;
+      entry.structure.actions.hidden = data;
+      if (data) entry.grid.show(); else entry.structure.ensureLoaded();
+    };
     entry.el = h('div', { class: 'ws-tab' },
-      h('div', { class: 'ws-toolbar' }, addButton, filterButton, h('span', { class: 'ws-toolbar-spacer' }), inspectorButton),
-      entry.filterBar.el,
-      h('div', { class: 'ws-tab-body' }, entry.grid.el, entry.inspector.el));
-    entry.show = () => { entry.el.hidden = false; entry.grid.show(); };
+      h('div', { class: 'ws-toolbar' },
+        h('div', { class: 'segmented', role: 'radiogroup', 'aria-label': 'Affichage' }, modeButtons),
+        dataTools, entry.structure.actions, h('span', { class: 'ws-toolbar-spacer' }), dataToolsRight),
+      filterWrap,
+      dataBody,
+      entry.structure.el);
+    entry.show = () => { entry.el.hidden = false; if (entry.mode === 'data') entry.grid.show(); };
     entry.hide = () => { entry.el.hidden = true; entry.grid.hide(); };
-    entry.destroy = () => { entry.destroyed = true; offModel(); offSelection(); entry.grid.destroy(); entry.el.remove(); };
+    entry.destroy = () => {
+      entry.destroyed = true; offModel(); offSelection(); entry.grid.destroy(); entry.structure.destroy(); entry.el.remove();
+    };
 
     if (o.kind === 'table') {
       api.primaryKey(sessionId, table).then((pk) => {
@@ -203,6 +253,13 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     stage.append(entry.el);
     grids.set(tab.key, entry);
     return entry;
+  }
+
+  /** Bascule Données / Structure ; la structure se charge au premier affichage. */
+  function setMode(entry, mode) {
+    if (entry.mode === mode) return;
+    if (mode === 'structure') entry.grid.commitEditor(); // saisie en cours : validée (ou refusée) avant de masquer la grille
+    entry.setMode(mode);
   }
 
   /** Sélection de l'onglet → texte au format demandé, ou null (rien à copier, sélection trop grande, erreur). */
@@ -441,7 +498,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
   function onCopy(e) {
     const entry = tabs.active && grids.get(tabs.active.key);
     if (entry?.kind === 'query') { entry.copy(e); return; }
-    if (!entry || !entry.grid.el.contains(document.activeElement) || isTextField(document.activeElement)) return;
+    if (!entry?.grid || !entry.grid.el.contains(document.activeElement) || isTextField(document.activeElement)) return;
     e.preventDefault(); // même sans texte : la copie native de la grille n'a pas de sens
     const text = copyText(entry, 'tsv');
     if (text != null) e.clipboardData.setData('text/plain', text);
@@ -479,6 +536,11 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       if (action === 'close') closeTab(tabs.active.key);
       return;
     }
+    if (action === 'showData' || action === 'showStructure') {
+      e.preventDefault();
+      if (entry?.setMode) setMode(entry, action === 'showData' ? 'data' : 'structure');
+      return;
+    }
     if (action === 'undo') {
       if (isTextField(e.target)) return; // le champ annule sa propre frappe
       e.preventDefault();
@@ -487,7 +549,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     }
     e.preventDefault();
     if (action === 'close') closeTab(tabs.active.key);
-    else if (action === 'find') entry?.filterBar.show();
+    else if (action === 'find') { if (entry?.mode !== 'structure') entry?.filterBar?.show(); }
     else if (action === 'save') save(entry);
   }
   document.addEventListener('keydown', onKeydown);
@@ -537,8 +599,11 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
       if (seq !== loadSeq) return; // un choix plus récent a pris le relais
       currentDatabase = database;
       const list = schemas.flatMap(({ schema, objects: objs }) => objs
-        .filter((o) => o.kind === 'table' || o.kind === 'view')
-        .map((o) => ({ ...o, database, schema, key: JSON.stringify([database, schema, o.name]) })));
+        .filter((o) => o.kind === 'table' || o.kind === 'view' || o.kind === 'function')
+        .map((o) => ({
+          ...o, database, schema,
+          key: o.kind === 'function' ? functionKey(database, { ...o, schema }) : JSON.stringify([database, schema, o.name]),
+        })));
       for (const o of list) objects.set(o.key, o);
       sidebar.setObjects(list);
     } catch (err) {

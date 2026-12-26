@@ -1,3 +1,5 @@
+mod export;
+mod structure;
 mod value;
 
 use std::collections::HashMap;
@@ -19,8 +21,8 @@ pub use value::mysql_to_value;
 use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    Change, Column, ColumnKind, DbObject, Filter, ObjectKind, Page, PageQuery, QueryChannel,
-    QueryResult, RowCount, SchemaObjects, TableRef, Value,
+    Change, Column, ColumnKind, DbObject, ExportBatch, ExportSource, Filter, ObjectKind, Page,
+    PageQuery, QueryChannel, QueryResult, RowCount, SchemaObjects, TableRef, TableStructure, Value,
 };
 use crate::sql::{
     build_change, count_rows, qualified_table, select_page_projected, Dialect, MySql, Projection,
@@ -76,8 +78,9 @@ struct MyChannel {
     conn: tokio::sync::Mutex<Conn>,
     /// Identifiant serveur de la connexion, visé par `KILL QUERY` sans verrouiller `conn`.
     conn_id: u32,
-    /// Annulation demandée pendant le `run` en cours : un `SLEEP` interrompu renvoie 1
-    /// au lieu d'une erreur, seul ce drapeau distingue alors l'annulation.
+    /// Annulation demandée pendant le `run` ou l'export en cours : un `SLEEP` interrompu
+    /// renvoie 1 au lieu d'une erreur, seul ce drapeau distingue alors l'annulation ;
+    /// l'export le lit aussi entre deux lignes.
     cancel_requested: AtomicBool,
 }
 
@@ -148,6 +151,35 @@ impl MySqlDriver {
                 c.enum_values = values;
             }
         }
+    }
+
+    /// Colonnes d'une lecture de table (`page`, export), valeurs des enums comprises,
+    /// et pour chacune : lue en aperçu binaire ?
+    async fn table_columns(
+        &self,
+        conn: &mut Conn,
+        t: &TableRef,
+    ) -> Result<(Vec<Column>, Vec<bool>)> {
+        let stmt = conn
+            .prep(format!("SELECT * FROM {}", qualified_table(&MySql, t)))
+            .await
+            .map_err(query_err)?;
+        let table_columns = stmt.columns();
+        let binary: Vec<bool> = table_columns.iter().map(value::is_binary).collect();
+        let mut columns: Vec<Column> = table_columns
+            .iter()
+            .map(|c| Column {
+                name: c.name_str().into_owned(),
+                type_name: value::type_name(c),
+                editable: !value::is_binary(c) && value::type_name(c) != "vector",
+                kind: value::column_kind(c),
+                enum_values: vec![],
+            })
+            .collect();
+        if columns.iter().any(|c| c.kind == ColumnKind::Enum) {
+            self.fill_enum_values(conn, t, &mut columns).await;
+        }
+        Ok((columns, binary))
     }
 
     /// Connexion du pool ; son ouverture est bornée par `connect_timeout`.
@@ -312,6 +344,26 @@ fn to_params(params: &[Option<String>]) -> Params {
     )
 }
 
+/// Fonctions et procédures de `database`, `detail` = `FUNCTION` ou `PROCEDURE`.
+async fn routines(conn: &mut Conn, database: &str) -> Result<Vec<DbObject>> {
+    let rows: Vec<(String, String)> = conn
+        .exec(
+            "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES \
+             WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME, ROUTINE_TYPE",
+            (database,),
+        )
+        .await
+        .map_err(query_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, ty)| DbObject {
+            name,
+            kind: ObjectKind::Function,
+            detail: Some(ty),
+        })
+        .collect())
+}
+
 fn query_err(e: mysql_async::Error) -> CoreError {
     match e {
         mysql_async::Error::Server(s) => CoreError::Query(s.message),
@@ -356,11 +408,13 @@ impl Driver for MySqlDriver {
                 } else {
                     ObjectKind::Table
                 },
+                detail: None,
             })
             .collect();
         objects.sort_by(|a, b| {
             (a.kind == ObjectKind::View, &a.name).cmp(&(b.kind == ObjectKind::View, &b.name))
         });
+        objects.extend(routines(&mut conn, database).await?);
         Ok(vec![SchemaObjects {
             schema: None,
             objects,
@@ -369,41 +423,8 @@ impl Driver for MySqlDriver {
 
     async fn page(&self, q: &PageQuery) -> Result<Page> {
         let mut conn = self.conn().await?;
-        let stmt = conn
-            .prep(format!(
-                "SELECT * FROM {}",
-                qualified_table(&MySql, &q.table)
-            ))
-            .await
-            .map_err(query_err)?;
-        let table_columns = stmt.columns();
-        let binary: Vec<bool> = table_columns.iter().map(value::is_binary).collect();
-        let mut columns: Vec<Column> = table_columns
-            .iter()
-            .map(|c| Column {
-                name: c.name_str().into_owned(),
-                type_name: value::type_name(c),
-                editable: !value::is_binary(c) && value::type_name(c) != "vector",
-                kind: value::column_kind(c),
-                enum_values: vec![],
-            })
-            .collect();
-        if columns.iter().any(|c| c.kind == ColumnKind::Enum) {
-            self.fill_enum_values(&mut conn, &q.table, &mut columns)
-                .await;
-        }
-        let projected: Vec<(String, Projection)> = columns
-            .iter()
-            .zip(&binary)
-            .map(|(c, &bin)| {
-                let p = if bin {
-                    Projection::BytesPreview
-                } else {
-                    Projection::Plain
-                };
-                (c.name.clone(), p)
-            })
-            .collect();
+        let (columns, binary) = self.table_columns(&mut conn, &q.table).await?;
+        let projected = page_projections(&columns, &binary);
         let built = select_page_projected(&MySql, q, &projected);
         let rows: Vec<Row> = conn
             .exec_iter(built.sql.as_str(), to_params(&built.params))
@@ -416,21 +437,7 @@ impl Driver for MySqlDriver {
         let limit = q.limit as usize;
         let mut out = Vec::with_capacity(rows.len().min(limit + 1));
         for row in rows {
-            let result_columns = row.columns();
-            let mut it = result_columns.iter().zip(row.unwrap());
-            let mut cells = Vec::with_capacity(binary.len());
-            for &bin in &binary {
-                let cell = if bin {
-                    // `_m{i}_len` puis `_m{i}` (aperçu hexadécimal).
-                    let len = it.next().map(|(_, v)| v);
-                    let hex = it.next().map(|(_, v)| v);
-                    preview_cell(len, hex)
-                } else {
-                    it.next().map_or(Value::Null, |(c, v)| mysql_to_value(c, v))
-                };
-                cells.push(cell);
-            }
-            out.push(cells);
+            out.push(page_row(row, &binary)?);
         }
         let has_more = out.len() > limit;
         out.truncate(limit);
@@ -453,6 +460,44 @@ impl Driver for MySqlDriver {
         )
         .await
         .map_err(query_err)
+    }
+
+    async fn structure(&self, t: &TableRef) -> Result<TableStructure> {
+        let mut conn = self.conn().await?;
+        structure::read(&mut conn, t).await
+    }
+
+    async fn function_ddl(&self, f: &TableRef, detail: Option<&str>) -> Result<String> {
+        let kind = match detail {
+            Some(k @ ("FUNCTION" | "PROCEDURE")) => k,
+            _ => {
+                return Err(CoreError::Query(
+                    "Type de routine inconnu : FUNCTION ou PROCEDURE attendu.".into(),
+                ))
+            }
+        };
+        let mut conn = self.conn().await?;
+        let row: Option<Row> = conn
+            .query_first(format!("SHOW CREATE {kind} {}", qualified_table(&MySql, f)))
+            .await
+            .map_err(query_err)?;
+        let not_found = || CoreError::NotFound(format!("Fonction introuvable : {}", f.name));
+        let row = row.ok_or_else(not_found)?;
+        // NULL quand l'utilisateur n'est ni le définisseur ni autorisé (SHOW_ROUTINE).
+        let ddl = row
+            .get_opt::<Option<String>, _>(2)
+            .and_then(|v| v.ok())
+            .flatten();
+        let Some(mut ddl) = ddl else {
+            return Err(CoreError::Query(format!(
+                "Définition de « {} » illisible : droits insuffisants (SHOW_ROUTINE).",
+                f.name
+            )));
+        };
+        if !ddl.trim_end().ends_with(';') {
+            ddl.push(';');
+        }
+        Ok(ddl)
     }
 
     async fn apply(&self, t: &TableRef, changes: &[Change]) -> Result<()> {
@@ -544,6 +589,19 @@ impl Driver for MySqlDriver {
                 let _ = self.kill_running(&c).await;
             }
         }
+    }
+
+    async fn export(
+        &self,
+        ch: &QueryChannel,
+        src: &ExportSource,
+        tx: tokio::sync::mpsc::Sender<ExportBatch>,
+    ) -> Result<u64> {
+        let channel = self.channel(ch).await?;
+        let mut conn = channel.conn.lock().await;
+        // Remis à faux verrou pris, comme dans `run`.
+        channel.cancel_requested.store(false, Ordering::SeqCst);
+        export::stream(self, &channel, &mut conn, src, tx).await
     }
 
     async fn count(&self, t: &TableRef, filters: &[Filter]) -> Result<RowCount> {
@@ -669,20 +727,61 @@ async fn read_enum_columns(conn: &mut Conn, t: &TableRef) -> Option<EnumColumns>
     )
 }
 
+/// Lecture de chaque colonne par `page` : telle quelle, ou en aperçu (taille et premiers
+/// octets en hexadécimal) si binaire.
+fn page_projections(columns: &[Column], binary: &[bool]) -> Vec<(String, Projection)> {
+    columns
+        .iter()
+        .zip(binary)
+        .map(|(c, &bin)| {
+            let p = if bin {
+                Projection::BytesPreview
+            } else {
+                Projection::Plain
+            };
+            (c.name.clone(), p)
+        })
+        .collect()
+}
+
+/// Convertit une ligne lue avec [`page_projections`] (colonnes `_m{i}`, `_m{i}_len`).
+fn page_row(row: Row, binary: &[bool]) -> Result<Vec<Value>> {
+    let result_columns = row.columns();
+    let mut it = result_columns.iter().zip(row.unwrap());
+    let mut cells = Vec::with_capacity(binary.len());
+    for &bin in binary {
+        let cell = if bin {
+            // `_m{i}_len` puis `_m{i}` (aperçu hexadécimal).
+            let len = it.next().map(|(_, v)| v);
+            let hex = it.next().map(|(_, v)| v);
+            hex_cell(len, hex)?
+        } else {
+            it.next().map_or(Value::Null, |(c, v)| mysql_to_value(c, v))
+        };
+        cells.push(cell);
+    }
+    Ok(cells)
+}
+
 /// Cellule binaire à partir de sa taille (`OCTET_LENGTH`) et de son aperçu hexadécimal.
-fn preview_cell(len: Option<mysql_async::Value>, hex: Option<mysql_async::Value>) -> Value {
+/// Taille connue mais hexadécimal NULL (refusé par le serveur) : erreur, jamais un aperçu vide.
+fn hex_cell(len: Option<mysql_async::Value>, hex: Option<mysql_async::Value>) -> Result<Value> {
     use mysql_async::Value as My;
     let len = match len {
         Some(My::Int(n)) => usize::try_from(n).unwrap_or(0),
         Some(My::UInt(n)) => usize::try_from(n).unwrap_or(usize::MAX),
         Some(My::Bytes(b)) => String::from_utf8_lossy(&b).parse().unwrap_or(0),
-        _ => return Value::Null,
+        _ => return Ok(Value::Null),
     };
     let preview_hex = match hex {
         Some(My::Bytes(b)) => String::from_utf8_lossy(&b).into_owned(),
-        _ => String::new(),
+        _ => {
+            return Err(CoreError::Query(format!(
+                "Valeur binaire de {len} octets illisible : le serveur n'a pas renvoyé son hexadécimal."
+            )))
+        }
     };
-    Value::Bytes { len, preview_hex }
+    Ok(Value::Bytes { len, preview_hex })
 }
 
 #[cfg(test)]
@@ -869,16 +968,24 @@ mod tests {
     }
 
     #[test]
-    fn preview_cell_reads_length_and_hex() {
+    fn hex_cell_reads_length_and_hex() {
         use mysql_async::Value as My;
         assert_eq!(
-            preview_cell(Some(My::Int(2)), Some(My::Bytes(b"00ff".to_vec()))),
+            hex_cell(Some(My::Int(2)), Some(My::Bytes(b"00ff".to_vec()))).unwrap(),
             Value::Bytes {
                 len: 2,
                 preview_hex: "00ff".into()
             }
         );
-        assert_eq!(preview_cell(Some(My::NULL), Some(My::NULL)), Value::Null);
+        assert_eq!(
+            hex_cell(Some(My::NULL), Some(My::NULL)).unwrap(),
+            Value::Null
+        );
+        // `HEX()` trop grand : NULL côté serveur, jamais un aperçu vide.
+        assert!(matches!(
+            hex_cell(Some(My::Int(9_000_000)), Some(My::NULL)),
+            Err(CoreError::Query(_))
+        ));
     }
 
     #[test]

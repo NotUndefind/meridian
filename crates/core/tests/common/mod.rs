@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::driver::Driver;
+use meridian_core::driver::EXPORT_CHANNEL_CAPACITY;
 use meridian_core::error::CoreError;
-use meridian_core::model::{QueryChannel, Value};
+use meridian_core::model::{Column, ExportBatch, ExportSource, QueryChannel, Value};
 use meridian_core::ssh::{open_tunnel, trust_host_key, HostKeyFiles};
 use meridian_core::store::{ConnectionConfig, SshAuth, SshConfig};
 use meridian_core::url::parse_connection_url;
@@ -152,4 +153,105 @@ pub async fn cancel_scenario<D: Driver + 'static>(d: std::sync::Arc<D>, sleep_sq
     );
     let r = d.run(&channel("q"), "SELECT 1", 1000).await.unwrap();
     assert_eq!(r.rows[0][0], Value::Int(1));
+}
+
+/// Exporte `src` sur le canal `ch` en gardant tout : colonnes, lignes, taille du plus gros lot.
+/// Vérifie le protocole (`Columns` d'abord, une seule fois) et le total renvoyé.
+pub async fn collect<D: Driver>(
+    d: &D,
+    ch: &QueryChannel,
+    src: &ExportSource,
+) -> (Vec<Column>, Vec<Vec<Value>>, usize) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(EXPORT_CHANNEL_CAPACITY);
+    let reading = async {
+        let (mut columns, mut rows, mut max_batch) = (None, Vec::new(), 0);
+        while let Some(batch) = rx.recv().await {
+            match batch {
+                ExportBatch::Columns(c) => {
+                    assert!(columns.is_none(), "Columns envoyé deux fois");
+                    columns = Some(c);
+                }
+                ExportBatch::Rows(r) => {
+                    assert!(columns.is_some(), "Rows avant Columns");
+                    max_batch = max_batch.max(r.len());
+                    rows.extend(r);
+                }
+            }
+        }
+        (columns, rows, max_batch)
+    };
+    let (sent, (columns, rows, max_batch)) = tokio::join!(d.export(ch, src, tx), reading);
+    assert_eq!(sent.unwrap() as usize, rows.len());
+    (columns.expect("Columns jamais envoyé"), rows, max_batch)
+}
+
+/// Comme [`collect`] sans garder les lignes : (lignes reçues, taille du plus gros lot, total renvoyé).
+pub async fn count_export<D: Driver>(
+    d: &D,
+    ch: &QueryChannel,
+    src: &ExportSource,
+) -> (u64, usize, u64) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(EXPORT_CHANNEL_CAPACITY);
+    let reading = async {
+        let (mut rows, mut max_batch) = (0u64, 0);
+        while let Some(batch) = rx.recv().await {
+            if let ExportBatch::Rows(r) = batch {
+                max_batch = max_batch.max(r.len());
+                rows += r.len() as u64;
+            }
+        }
+        (rows, max_batch)
+    };
+    let (sent, (rows, max_batch)) = tokio::join!(d.export(ch, src, tx), reading);
+    (rows, max_batch, sent.unwrap())
+}
+
+/// Exporte `src` sur le canal `id` dans une tâche ; après le premier lot de lignes, `stop`
+/// (annulation, ou abandon du récepteur si `drop_receiver`). Renvoie le résultat de
+/// l'export, le nombre de lignes reçues et le délai entre l'arrêt et la fin de l'export.
+pub async fn stop_export_after_first_batch<D: Driver + 'static>(
+    d: std::sync::Arc<D>,
+    id: &str,
+    database: Option<String>,
+    src: ExportSource,
+    drop_receiver: bool,
+) -> (meridian_core::error::Result<u64>, u64, std::time::Duration) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(EXPORT_CHANNEL_CAPACITY);
+    let ch = QueryChannel {
+        id: id.into(),
+        database,
+    };
+    let running = tokio::spawn({
+        let d = std::sync::Arc::clone(&d);
+        async move { d.export(&ch, &src, tx).await }
+    });
+    let mut received = 0u64;
+    loop {
+        let Some(batch) = rx.recv().await else {
+            panic!("export arrêté avant le premier lot : {:?}", running.await);
+        };
+        match batch {
+            ExportBatch::Columns(_) => {}
+            ExportBatch::Rows(r) => {
+                received += r.len() as u64;
+                break;
+            }
+        }
+    }
+    let started = std::time::Instant::now();
+    if drop_receiver {
+        drop(rx);
+    } else {
+        d.cancel(id).await.unwrap();
+        while let Some(batch) = rx.recv().await {
+            if let ExportBatch::Rows(r) = batch {
+                received += r.len() as u64;
+            }
+        }
+    }
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), running)
+        .await
+        .expect("l'export doit s'arrêter")
+        .unwrap();
+    (outcome, received, started.elapsed())
 }
