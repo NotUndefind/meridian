@@ -10,7 +10,7 @@ import {
 } from '../connection-form.js';
 
 /** Couleurs vives de tokens.css (enregistrées par nom, rendues via var(--nom) pour suivre le thème). */
-export const COLORS = [
+const COLORS = [
   ['red', 'Rouge'], ['orange', 'Orange'], ['ochre', 'Ocre'], ['green', 'Vert'], ['teal', 'Bleu canard'], ['violet', 'Violet'],
 ];
 const COLOR_NAMES = new Set(COLORS.map(([name]) => name));

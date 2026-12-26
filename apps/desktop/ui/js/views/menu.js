@@ -5,7 +5,7 @@ import { h } from '../ui.js';
 
 let current = null;
 
-export function closeMenu() {
+function closeMenu() {
   if (!current) return;
   const { el, off } = current;
   current = null;

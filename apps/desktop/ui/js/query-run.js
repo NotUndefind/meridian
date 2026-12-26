@@ -1,9 +1,8 @@
 // Modèle d'exécution SQL : choix des instructions, boucle séquentielle, annulation, lignes de « Messages ».
 // Pur (testé sans DOM). Les positions sont en unités UTF-16, comme celles de split_sql.
-import { formatCount } from './format.js';
+import { formatCount, plural } from './format.js';
 
 const MAX_LABEL = 80;
-const plural = (n, word) => `${word}${n > 1 ? 's' : ''}`;
 
 /** spans : [{ start, end, text }] triés ; cursor : position UTF-16 → span ou null.
  *  Un curseur dans un blanc après une instruction désigne cette instruction ; avant la première → la première. */
@@ -33,7 +32,7 @@ export function statementsToRun(spans, { from, to }, mode) {
   return span ? [span] : [];
 }
 
-export const CANCEL_RETRY_MS = 250;
+const CANCEL_RETRY_MS = 250;
 
 /** Lance les instructions une à une ; s'arrête à la première erreur ou après cancel().
  *  La première instruction est lancée de façon synchrone (cancel() juste après l'appel l'atteint).

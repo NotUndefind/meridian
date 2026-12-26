@@ -224,6 +224,3 @@ export function scrollMetrics(count, rowHeight, viewport, max = MAX_SCROLL_PX) {
 
 /** Première ligne visible pour un scrollTop donné. */
 export const rowAtScroll = (scrollTop, m) => Math.floor(m.realTop(scrollTop) / m.rowHeight);
-
-/** scrollTop qui amène la ligne `row` en haut de la zone visible. */
-export const scrollForRow = (row, m) => (row * m.rowHeight) / m.ratio;

@@ -50,7 +50,7 @@ export function settingsButton() {
   }, icon('sliders-horizontal', 15));
 }
 
-export function openSettingsSheet() {
+function openSettingsSheet() {
   return openSheet((close) => {
     const themeBtns = THEMES.map(([value, label]) => {
       const b = h('button', { type: 'button', class: 'seg-btn', role: 'radio', 'aria-checked': 'false' }, label);

@@ -515,7 +515,7 @@ export async function mountWorkspace(root, { sessionId, connection, onDisconnect
     const current = active && entryFor(active);
     current?.show();
     empty.hidden = Boolean(active);
-    statusbar.show(current?.model ?? null, current?.draft ?? null);
+    refreshStatus();
     tabBar.render(tabs);
     sidebar.setActive(active?.key ?? null);
   }

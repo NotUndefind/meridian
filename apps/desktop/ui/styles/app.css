@@ -49,12 +49,6 @@ html.is-browser .topbar { padding-left: 14px; }
 .btn--sm { height: 26px; padding: 0 11px; font-size: var(--fs-sm); }
 .btn:focus-visible { outline-offset: 2px; border-radius: var(--r-md); }
 
-.pill {
-  display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 7px;
-  border-radius: 999px; font-size: var(--fs-xs); font-weight: 500; line-height: 1; white-space: nowrap; flex: none;
-  background: var(--seg-track); color: var(--ink-2);
-}
-
 .segmented { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--r-md); background: var(--seg-track); flex-wrap: nowrap; }
 .seg-btn {
   display: inline-flex; align-items: center; gap: 6px;
@@ -66,7 +60,6 @@ html.is-browser .topbar { padding-left: 14px; }
 .seg-btn:disabled { opacity: .5; }
 .seg-btn[aria-checked="true"] { background: var(--seg-on); color: var(--ink); box-shadow: var(--shadow-sm), 0 0 0 .5px var(--line); }
 .seg-btn:focus-visible { outline-offset: 0; outline-width: 2px; }
-.seg-btn .pill { height: 15px; padding: 0 5px; font-size: 10px; }
 
 .select-wrap {
   position: relative; display: inline-flex; align-items: center; height: 30px; padding: 0; flex: none; cursor: pointer;
@@ -90,7 +83,7 @@ html.is-browser .topbar { padding-left: 14px; }
 .home-hero .brand-mark { width: 110px; height: 69px; margin: 0 auto 16px; }
 .home-title { font-family: var(--font-serif); font-size: var(--fs-display); font-weight: 600; letter-spacing: -.02em; line-height: 1.05; }
 .home-sub { margin-top: 8px; color: var(--ink-2); }
-.home-actions { display: flex; justify-content: center; margin-top: 20px; }
+.home-actions { display: flex; justify-content: center; gap: 8px; margin-top: 20px; }
 
 .conn-section + .conn-section { margin-top: 22px; }
 .conn-heading { font-size: var(--fs-xs); font-weight: 600; color: var(--ink-3); padding: 0 12px 6px; display: flex; gap: 6px; }
@@ -372,7 +365,6 @@ html.is-browser .sidebar { background: var(--sidebar-fallback); }
 .check { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; color: var(--ink-2); font-size: 12.5px; }
 .btn--danger { background: var(--red); color: #fff; box-shadow: var(--shadow-sm); }
 .btn--danger:hover:not(:disabled) { filter: brightness(.94); }
-.home-actions { gap: 8px; }
 
 .conn-more {
   flex: none; width: 26px; height: 24px; border: 0; border-radius: var(--r-sm); background: transparent;
@@ -443,7 +435,6 @@ html.is-browser .sidebar { background: var(--sidebar-fallback); }
 .result-message--error { color: var(--red); }
 
 /* ---------- Réglages ---------- */
-.field-hint { font-size: var(--fs-xs); color: var(--ink-3); }
 .field-input--num { width: 110px; }
 
 /* ---------- Structure, DDL, fonctions ---------- */
