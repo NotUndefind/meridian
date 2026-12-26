@@ -57,7 +57,6 @@ export const api = {
   saveSettings: (settings) => invoke('save_settings', { settings }),
   listGroups: () => invoke('list_groups'),
   saveGroup: (group) => invoke('save_group', { group }),
-  deleteGroup: (id) => invoke('delete_group', { id }),
   connect: (connectionId) => invoke('connect', { connectionId }),
   disconnect: (sessionId) => invoke('disconnect', { sessionId }),
   listDatabases: (sessionId) => invoke('list_databases', { sessionId }),

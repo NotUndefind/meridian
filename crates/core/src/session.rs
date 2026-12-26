@@ -29,7 +29,7 @@ impl SessionManager {
         host_keys: &HostKeyFiles,
     ) -> Result<String> {
         let connected = connect(cfg, creds, host_keys).await?;
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = crate::store::new_id();
         self.sessions.write().await.insert(id.clone(), connected);
         Ok(id)
     }

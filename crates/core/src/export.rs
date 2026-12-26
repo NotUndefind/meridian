@@ -219,7 +219,7 @@ fn unique_keys(columns: &[Column]) -> Vec<String> {
             while used.contains(&key) {
                 n += 1;
                 key = format!("{}_{n}", c.name);
-                while real.contains(key.as_str()) && key != c.name {
+                while real.contains(key.as_str()) {
                     n += 1;
                     key = format!("{}_{n}", c.name);
                 }

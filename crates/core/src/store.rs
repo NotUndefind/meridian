@@ -130,7 +130,21 @@ pub fn data_dir() -> PathBuf {
         .join("com.julesbourin.meridian")
 }
 
-fn new_id() -> String {
+/// Écrit `value` en JSON dans `dir/file_name` : fichier `.tmp` puis rename (atomique).
+pub(crate) fn write_json_atomic(
+    dir: &Path,
+    file_name: &str,
+    value: &impl serde::Serialize,
+) -> Result<()> {
+    let io = |e: std::io::Error| CoreError::Io(e.to_string());
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let json = serde_json::to_string_pretty(value).map_err(|e| CoreError::Io(e.to_string()))?;
+    let tmp = dir.join(format!("{file_name}.tmp"));
+    std::fs::write(&tmp, json).map_err(io)?;
+    std::fs::rename(&tmp, dir.join(file_name)).map_err(io)
+}
+
+pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
@@ -244,18 +258,15 @@ impl Store {
                 "{FILE_NAME} vient d'une version plus récente de Meridian : il n'est pas modifié"
             )));
         }
-        let io = |e: std::io::Error| CoreError::Io(e.to_string());
-        std::fs::create_dir_all(&self.dir).map_err(io)?;
-        let content = FileContent {
-            version: FILE_VERSION,
-            connections: self.connections.clone(),
-            groups: self.groups.clone(),
-        };
-        let json =
-            serde_json::to_string_pretty(&content).map_err(|e| CoreError::Io(e.to_string()))?;
-        let tmp = self.dir.join(format!("{FILE_NAME}.tmp"));
-        std::fs::write(&tmp, json).map_err(io)?;
-        std::fs::rename(&tmp, self.dir.join(FILE_NAME)).map_err(io)
+        write_json_atomic(
+            &self.dir,
+            FILE_NAME,
+            &FileContent {
+                version: FILE_VERSION,
+                connections: self.connections.clone(),
+                groups: self.groups.clone(),
+            },
+        )
     }
 }
 

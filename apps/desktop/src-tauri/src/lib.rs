@@ -23,7 +23,6 @@ pub fn run() {
             commands::get_settings,
             commands::save_settings,
             commands::save_group,
-            commands::delete_group,
             commands::connect,
             commands::disconnect,
             commands::list_databases,

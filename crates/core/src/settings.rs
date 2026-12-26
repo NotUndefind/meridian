@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 
 const PAGE_SIZE: std::ops::RangeInclusive<u32> = 100..=1000;
 const FONT_SIZE: std::ops::RangeInclusive<u32> = 10..=24;
@@ -73,15 +73,11 @@ impl Settings {
         }
     }
 
-    /// Bornées avant écriture ; écriture atomique (.tmp puis rename).
-    pub fn save(&self, dir: &Path) -> Result<()> {
-        let io = |e: std::io::Error| CoreError::Io(e.to_string());
-        std::fs::create_dir_all(dir).map_err(io)?;
-        let json = serde_json::to_string_pretty(&self.clone().normalized())
-            .map_err(|e| CoreError::Io(e.to_string()))?;
-        let tmp = dir.join(format!("{}.tmp", Self::FILE_NAME));
-        std::fs::write(&tmp, json).map_err(io)?;
-        std::fs::rename(&tmp, dir.join(Self::FILE_NAME)).map_err(io)
+    /// Bornées avant écriture (atomique) ; renvoie la version bornée.
+    pub fn save(&self, dir: &Path) -> Result<Settings> {
+        let normalized = self.clone().normalized();
+        crate::store::write_json_atomic(dir, Self::FILE_NAME, &normalized)?;
+        Ok(normalized)
     }
 
     pub fn normalized(self) -> Settings {

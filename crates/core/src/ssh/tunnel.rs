@@ -185,10 +185,7 @@ pub async fn open_tunnel(
     });
     let verdict: Verdict = Arc::default();
     let handler = Client {
-        files: HostKeyFiles {
-            user: files.user.clone(),
-            app: files.app.clone(),
-        },
+        files: files.clone(),
         host: host.to_string(),
         port,
         verdict: verdict.clone(),

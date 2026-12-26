@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, Result};
 
 use russh::keys::HashAlg;
-pub use russh::keys::PublicKey;
+use russh::keys::PublicKey;
 
+#[derive(Clone)]
 pub struct HostKeyFiles {
     pub user: Option<PathBuf>,
     pub app: PathBuf,
@@ -51,7 +52,7 @@ struct KnownEntry {
     key: PublicKey,
 }
 
-pub fn host_key_info(host: &str, port: u16, key: &PublicKey) -> HostKeyInfo {
+pub(super) fn host_key_info(host: &str, port: u16, key: &PublicKey) -> HostKeyInfo {
     HostKeyInfo {
         host: host.to_string(),
         port,
@@ -167,7 +168,7 @@ fn same_key(a: &PublicKey, b: &PublicKey) -> bool {
     a.key_data() == b.key_data()
 }
 
-pub fn check_host_key(
+pub(super) fn check_host_key(
     files: &HostKeyFiles,
     host: &str,
     port: u16,

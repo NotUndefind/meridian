@@ -75,6 +75,11 @@ pub struct AppState {
     dir: PathBuf,
 }
 
+/// Canal de requête dédié à un export (indépendant des onglets).
+fn export_channel_id(export_id: &str) -> String {
+    format!("export:{export_id}")
+}
+
 impl AppState {
     pub fn new(dir: PathBuf, secrets: Arc<dyn SecretStore>, host_keys: HostKeyFiles) -> Self {
         Self {
@@ -139,7 +144,7 @@ impl AppState {
         ssh_secret: Option<String>,
     ) -> Result<ConnectionConfig, CommandError> {
         if c.id.is_empty() {
-            c.id = uuid::Uuid::new_v4().to_string();
+            c.id = meridian_core::store::new_id();
         }
         let previous = self
             .store()
@@ -316,9 +321,7 @@ impl AppState {
 
     /// Enregistre les réglages bornés et renvoie la version bornée.
     pub fn save_settings(&self, settings: Settings) -> Result<Settings, CommandError> {
-        let settings = settings.normalized();
-        settings.save(&self.dir)?;
-        Ok(settings)
+        Ok(settings.save(&self.dir)?)
     }
 
     pub fn list_groups(&self) -> Vec<Group> {
@@ -327,10 +330,6 @@ impl AppState {
 
     pub fn save_group(&self, g: Group) -> Result<Group, CommandError> {
         self.update_store(|s| Ok(s.upsert_group(g)))
-    }
-
-    pub fn delete_group(&self, id: &str) -> Result<(), CommandError> {
-        self.update_store(|s| s.delete_group(id))
     }
 
     pub async fn connect(&self, connection_id: &str) -> Result<String, CommandError> {
@@ -446,7 +445,7 @@ impl AppState {
             ExportSource::Query { database, .. } => database.clone(),
         };
         let channel = QueryChannel {
-            id: format!("export:{export_id}"),
+            id: export_channel_id(export_id),
             database,
         };
         Ok(run_export(driver, channel, source, options, path, progress).await?)
@@ -461,7 +460,7 @@ impl AppState {
             .sessions
             .driver(session_id)
             .await?
-            .cancel(&format!("export:{export_id}"))
+            .cancel(&export_channel_id(export_id))
             .await?)
     }
 
@@ -720,8 +719,14 @@ mod tests {
         assert_eq!(reloaded.list_connections().len(), 1);
         assert_eq!(reloaded.list_groups().len(), 1);
         reloaded.delete_connection(&c.id).unwrap();
-        reloaded.delete_group(&g.id).unwrap();
-        assert_eq!(reloaded.delete_group(&g.id).unwrap_err().code, "not_found");
+        reloaded.update_store(|s| s.delete_group(&g.id)).unwrap();
+        assert_eq!(
+            reloaded
+                .update_store(|s| s.delete_group(&g.id))
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
         let again = mem_state(d.path());
         assert!(again.list_connections().is_empty() && again.list_groups().is_empty());
     }
@@ -775,7 +780,10 @@ mod tests {
         // Un dossier non vide à la place du fichier final fait échouer le rename.
         std::fs::remove_file(d.path().join("connections.json")).unwrap();
         std::fs::create_dir_all(d.path().join("connections.json").join("bloque")).unwrap();
-        assert_eq!(st.delete_group(&g.id).unwrap_err().code, "io");
+        assert_eq!(
+            st.update_store(|s| s.delete_group(&g.id)).unwrap_err().code,
+            "io"
+        );
         assert_eq!(st.delete_connection(&c.id).unwrap_err().code, "io");
         assert_eq!(st.list_groups(), vec![g.clone()]);
         let conns = st.list_connections();

@@ -88,11 +88,6 @@ pub fn save_group(state: State<AppState>, group: Group) -> Res<Group> {
 }
 
 #[tauri::command]
-pub fn delete_group(state: State<AppState>, id: String) -> Res<()> {
-    state.delete_group(&id)
-}
-
-#[tauri::command]
 pub async fn connect(state: State<'_, AppState>, connection_id: String) -> Res<String> {
     state.connect(&connection_id).await
 }
