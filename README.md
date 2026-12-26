@@ -9,6 +9,10 @@
   <strong>PostgreSQL, MySQL / MariaDB et SQLite</strong>, dans une seule app rapide.
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/readme/02-donnees-filtres.png" width="820" alt="Table filtrée avec l'inspecteur de ligne">
+</p>
+
 ## Fonctionnalités
 
 - **Trois moteurs** : PostgreSQL, MySQL / MariaDB et SQLite, chacun avec son driver natif (tous les types sont lus, un type inconnu s'affiche en texte au lieu de faire échouer la requête).
@@ -22,7 +26,7 @@
 - **Navigation** : bases, schémas, tables, vues et fonctions dans la barre latérale, avec recherche ; un onglet par table ou par requête ; plusieurs connexions ouvertes en même temps.
 - **Données** :
   - grille paginée et virtualisée, tri par colonne fait par le serveur ;
-  - **filtres** `colonne · opérateur · valeur` combinés (`=`, `≠`, `<`, `>`, `contient`, `commence par`, `est NULL`, `dans (liste)`…) ;
+  - **filtres** `colonne · opérateur · valeur` combinés (`=`, `≠`, `<`, `>`, `entre`, `contient`, `commence par`, `est NULL`, `dans (liste)`…) ;
   - **inspecteur** : la ligne sélectionnée en vue clé / valeur ;
   - `NULL` et chaîne vide toujours distingués.
 - **Édition** : modifier des cellules, ajouter, dupliquer ou supprimer des lignes. Tout reste en brouillon, surligné, jusqu'à **⌘S** qui applique en une seule transaction ; **⌘Z** jette le brouillon. Une table sans clé primaire reste en lecture seule.
@@ -39,6 +43,21 @@
 - **Structure** (lecture seule) : colonnes (type, null, défaut), index, clés étrangères, contraintes et **DDL** ; DDL des fonctions.
 - **Export** d'une table (avec ses filtres et son tri) ou d'un résultat SQL en **CSV** ou **JSON**, écrit en flux : rien n'est chargé en entier en mémoire, et l'export peut être annulé.
 - **Réglages** : thème clair, sombre ou système, nombre de lignes par page, police de l'éditeur.
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/readme/03-editeur-sql.png" alt="Éditeur SQL et résultat d'une requête"></td>
+    <td><img src="docs/screenshots/readme/04-structure.png" alt="Vue Structure : colonnes, index, clés étrangères et DDL"></td>
+  </tr>
+  <tr>
+    <td align="center">Éditeur SQL</td>
+    <td align="center">Structure et DDL</td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/readme/01-accueil.png" width="620" alt="Écran d'accueil avec la liste des connexions">
+</p>
 
 ## Installation
 
