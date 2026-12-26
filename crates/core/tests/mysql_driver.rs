@@ -6,11 +6,13 @@ use meridian_core::driver::mysql::MySqlDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, ExportSource, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
+    Change, ColumnKind, ExportSource, Filter, FilterOp, KeyPart, ObjectKind, PageQuery,
     QueryChannel, RowCount, Sort, TableRef, Value,
 };
 use meridian_core::store::{ConnectionConfig, SslMode};
 use serde_json::json;
+
+use common::{ch, filter, set};
 
 /// Les tests de structure recréent les mêmes tables `s6_*` : un seul à la fois.
 static S6: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -285,22 +287,6 @@ async fn via_connects_to_local_address() {
         MySqlDriver::connect(&cfg, pw, Some(via))
             .await
             .unwrap_or_else(|e| panic!("{server} : {e:?}"));
-    }
-}
-
-fn filter(column: &str, op: FilterOp, value: &str) -> Filter {
-    Filter {
-        column: column.into(),
-        op,
-        value: value.into(),
-        to: String::new(),
-    }
-}
-
-fn set(column: &str, value: &str) -> Assign {
-    Assign {
-        column: column.into(),
-        value: Some(value.into()),
     }
 }
 
@@ -636,13 +622,6 @@ async fn enum_values_cached_until_objects_refresh() {
             ["a", "b", "c"],
             "{server}"
         );
-    }
-}
-
-fn ch(id: &str) -> QueryChannel {
-    QueryChannel {
-        id: id.into(),
-        database: None,
     }
 }
 

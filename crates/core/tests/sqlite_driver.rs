@@ -1,13 +1,17 @@
+mod common;
+
 use meridian_core::driver::sqlite::SqliteDriver;
 use meridian_core::driver::{Driver, EXPORT_BATCH_ROWS, EXPORT_CHANNEL_CAPACITY};
 use meridian_core::error::CoreError;
 use meridian_core::model::{
     Assign, Change, ColumnKind, DbObject, ExportBatch, ExportSource, Filter, FilterOp, KeyPart,
-    ObjectKind, PageQuery, QueryChannel, RowCount, Sort, TableRef, Value,
+    ObjectKind, PageQuery, RowCount, Sort, TableRef, Value,
 };
 use serde_json::json;
 use std::path::PathBuf;
 use tempfile::TempDir;
+
+use common::ch;
 
 fn table(name: &str) -> TableRef {
     TableRef {
@@ -386,13 +390,6 @@ async fn column_kinds_follow_affinity_and_between_filters() {
     assert_eq!(drv.count(&table("k"), &f).await.unwrap().rows, 2);
     let f = [flt("ok", FilterOp::Eq, "0")];
     assert_eq!(drv.count(&table("k"), &f).await.unwrap().rows, 1);
-}
-
-fn ch(id: &str) -> QueryChannel {
-    QueryChannel {
-        id: id.into(),
-        database: None,
-    }
 }
 
 #[tokio::test]

@@ -7,11 +7,13 @@ use meridian_core::driver::postgres::PostgresDriver;
 use meridian_core::driver::Driver;
 use meridian_core::error::CoreError;
 use meridian_core::model::{
-    Assign, Change, ColumnKind, ConstraintKind, ExportSource, Filter, FilterOp, KeyPart,
-    ObjectKind, PageQuery, QueryChannel, RowCount, Sort, TableRef, Value,
+    Change, ColumnKind, ConstraintKind, ExportSource, Filter, FilterOp, KeyPart, ObjectKind,
+    PageQuery, QueryChannel, RowCount, Sort, TableRef, Value,
 };
 use meridian_core::store::SslMode;
 use serde_json::json;
+
+use common::{ch, filter, set};
 use tokio::sync::RwLock;
 
 /// Le test de reconnexion coupe toutes les connexions « Meridian » : il prend le
@@ -263,22 +265,6 @@ async fn via_connects_to_local_address() {
     );
     cfg.host = Some("db.invalid".into());
     PostgresDriver::connect(&cfg, pw, Some(via)).await.unwrap();
-}
-
-fn filter(column: &str, op: FilterOp, value: &str) -> Filter {
-    Filter {
-        column: column.into(),
-        op,
-        value: value.into(),
-        to: String::new(),
-    }
-}
-
-fn set(column: &str, value: &str) -> Assign {
-    Assign {
-        column: column.into(),
-        value: Some(value.into()),
-    }
 }
 
 fn key(column: &str, value: Value) -> Vec<KeyPart> {
@@ -666,13 +652,6 @@ async fn pg_column_kinds_and_enum_values() {
     assert_eq!(column_of(&d.page(&q).await.unwrap(), "id"), [Value::Int(2)]);
 }
 
-fn ch(id: &str) -> QueryChannel {
-    QueryChannel {
-        id: id.into(),
-        database: None,
-    }
-}
-
 #[tokio::test]
 #[ignore = "docker"]
 async fn pg_run_returns_typed_rows() {
@@ -792,7 +771,7 @@ async fn pg_channel_keeps_transaction_state() {
 #[ignore = "docker"]
 async fn pg_cancel_interrupts_and_channel_survives() {
     let _g = BACKENDS.read().await;
-    common::pg_cancel_scenario(std::sync::Arc::new(driver().await)).await;
+    common::cancel_scenario(std::sync::Arc::new(driver().await), "SELECT pg_sleep(30)").await;
 }
 
 #[tokio::test]
@@ -802,7 +781,7 @@ async fn pg_cancel_over_ssl_interrupts_and_channel_survives() {
     let (mut cfg, pw) = common::pg_config();
     cfg.ssl = SslMode::NoVerify;
     let d = PostgresDriver::connect(&cfg, pw, None).await.unwrap();
-    common::pg_cancel_scenario(std::sync::Arc::new(d)).await;
+    common::cancel_scenario(std::sync::Arc::new(d), "SELECT pg_sleep(30)").await;
 }
 
 #[tokio::test]

@@ -1,5 +1,7 @@
 //! `run_export` de bout en bout sur SQLite (sans Docker).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,8 +10,10 @@ use meridian_core::driver::sqlite::SqliteDriver;
 use meridian_core::driver::{Driver, EXPORT_BATCH_ROWS, EXPORT_CHANNEL_CAPACITY};
 use meridian_core::error::CoreError;
 use meridian_core::export::{run_export, ExportFormat, ExportOptions};
-use meridian_core::model::{ExportBatch, ExportSource, QueryChannel, Sort, TableRef};
+use meridian_core::model::{ExportBatch, ExportSource, Sort, TableRef};
 use tempfile::TempDir;
+
+use common::ch;
 
 /// Base temporaire avec une table `ex` de `rows` lignes.
 fn fixture(rows: u32) -> (TempDir, Arc<dyn Driver>) {
@@ -29,13 +33,6 @@ fn fixture(rows: u32) -> (TempDir, Arc<dyn Driver>) {
     drop(conn);
     let drv: Arc<dyn Driver> = Arc::new(SqliteDriver::open(&path).unwrap());
     (dir, drv)
-}
-
-fn ch(id: &str) -> QueryChannel {
-    QueryChannel {
-        id: id.into(),
-        database: None,
-    }
 }
 
 fn table_src() -> ExportSource {

@@ -377,5 +377,5 @@ async fn pg_cancel_through_ssh_tunnel() {
     let d = PostgresDriver::connect(&cfg, pw, Some(tunnel.local_addr()))
         .await
         .expect("PostgreSQL via le tunnel");
-    pg_cancel_scenario(std::sync::Arc::new(d)).await;
+    cancel_scenario(std::sync::Arc::new(d), "SELECT pg_sleep(30)").await;
 }
