@@ -48,7 +48,11 @@ export function mountHome(root, { onOpen, onNew, onImport, onEdit, onCopyUrl, on
     const li = h('li', { class: 'conn-item', tabIndex: 0, dataset: { id: c.id }, title: detail || c.name },
       h('span', { class: 'dot', style: dot ? `--dot: ${dot}` : null, 'aria-hidden': 'true' }),
       h('span', { class: 'conn-name' }, c.name),
-      detail && h('span', { class: `conn-detail${c.engine === 'sqlite' ? ' conn-detail--path' : ''}` }, detail),
+      detail && (c.engine === 'sqlite'
+        // Le conteneur en rtl tronque le début du chemin ; le <bdi dir="ltr"> garde le texte dans l'ordre
+        // (sans lui, le « / » du début passe à la fin : « private/tmp/big.db/ »).
+        ? h('span', { class: 'conn-detail conn-detail--path' }, h('bdi', { dir: 'ltr' }, detail))
+        : h('span', { class: 'conn-detail' }, detail)),
       more);
     li.addEventListener('dblclick', () => onOpen(c));
     li.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target === li) onOpen(c); });
