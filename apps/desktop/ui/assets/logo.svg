@@ -1,7 +1,3 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <path d="M15.6 49.4A50.0 35.0 -35 0 1 50.0 15.6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
-  <path d="M24.8 34.5A50.0 35.0 -35 0 1 33.6 25.7" fill="none" stroke="currentColor" stroke-width="3.75" stroke-linecap="butt" opacity="1"/>
-  <path d="M19.6 41.6A50.0 35.0 -35 0 1 24.8 34.5" fill="none" stroke="currentColor" stroke-width="2.88" stroke-linecap="butt" opacity="0.6"/>
-  <path d="M17.0 46.2A50.0 35.0 -35 0 1 19.6 41.6" fill="none" stroke="currentColor" stroke-width="2.12" stroke-linecap="butt" opacity="0.3"/>
-  <path d="M33.6 17.7 L35.4 24.0 L41.6 25.7 L35.4 27.5 L33.6 33.7 L31.9 27.5 L25.6 25.7 L31.9 24.0Z" fill="currentColor"/>
+  <path transform="translate(-7.25 -6.47) scale(0.157)" d="M78 327 C170 290 250 262 302 238 C330 225 341 200 343 163 C345 208 360 222 422 209 C370 228 334 250 327 312 C325 280 318 266 296 268 C240 276 150 305 78 327Z" fill="currentColor"/>
 </svg>
