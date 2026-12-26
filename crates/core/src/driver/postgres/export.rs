@@ -20,8 +20,8 @@ use super::{
     as_sql, projected_row, projections, result_column, result_row, run_err, table_columns,
     text_params, PgChannel, PostgresDriver,
 };
-use crate::driver::export_writes_refused;
 use crate::driver::sink::ExportSink;
+use crate::driver::{export_writes_refused, nothing_to_export};
 use crate::error::{CoreError, Result};
 use crate::model::{ExportBatch, ExportSource, Value};
 use crate::sql::{select_all_projected, Postgres, Projection};
@@ -67,9 +67,7 @@ pub(super) async fn stream(
                 .await
                 .map_err(|e| cancelled_or(channel, run_err(e)))?;
             if stmt.columns().is_empty() {
-                return Err(CoreError::Query(
-                    "Cette instruction ne renvoie pas de lignes : rien à exporter.".into(),
-                ));
+                return Err(nothing_to_export());
             }
             let types: Vec<_> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
             let columns = stmt

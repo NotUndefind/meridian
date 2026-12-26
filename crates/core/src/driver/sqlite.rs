@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use rusqlite::types::ValueRef;
 use rusqlite::{Batch, Connection, ErrorCode, InterruptHandle, OpenFlags, Statement};
 
-use super::{row_gone_error, Driver};
+use super::{row_gone_error, Driver, PREVIEW_BYTES};
 use crate::error::{CoreError, Result};
 use crate::model::{
     Change, Column, ColumnInfo, ColumnKind, ConstraintInfo, ConstraintKind, DbObject, ExportBatch,
@@ -18,7 +18,6 @@ use crate::model::{
 };
 use crate::sql::{build_change, count_rows, select_page, Dialect, Sqlite};
 
-const PREVIEW_BYTES: usize = 32;
 /// Attente maximale quand une autre application verrouille la base.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -569,10 +568,6 @@ fn index_predicate(sql: &str) -> Option<String> {
 
 #[async_trait]
 impl Driver for SqliteDriver {
-    fn dialect(&self) -> &dyn Dialect {
-        &Sqlite
-    }
-
     async fn databases(&self) -> Result<Vec<String>> {
         Ok(vec!["main".into()])
     }
@@ -889,7 +884,7 @@ fn convert_full(v: ValueRef<'_>, declared: &str) -> Value {
 fn convert_blob_limited(v: ValueRef<'_>, declared: &str, max_bytes: usize) -> Value {
     match v {
         ValueRef::Null => Value::Null,
-        ValueRef::Integer(i) if declared == "bool" || declared == "boolean" => Value::Bool(i != 0),
+        ValueRef::Integer(i) if declared.contains("bool") => Value::Bool(i != 0),
         ValueRef::Integer(i) => Value::Int(i),
         ValueRef::Real(f) => Value::Float(f),
         ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
@@ -956,6 +951,8 @@ fn convert_text(text: &str, declared: &str) -> Value {
         Value::Timestamp(text.to_string())
     } else if declared.contains("date") {
         Value::Date(text.to_string())
+    } else if declared.contains("time") {
+        Value::Time(text.to_string())
     } else {
         Value::Text(text.to_string())
     }
@@ -965,6 +962,32 @@ fn convert_text(text: &str, declared: &str) -> Value {
 mod tests {
     use super::*;
     use crate::model::{PageQuery, TableRef};
+
+    #[test]
+    fn time_column_text_becomes_time_value() {
+        assert_eq!(
+            convert_text("12:30:00", "time"),
+            Value::Time("12:30:00".into())
+        );
+        assert_eq!(
+            convert_text("2024-01-02 03:04:05", "datetime"),
+            Value::Timestamp("2024-01-02 03:04:05".into())
+        );
+        assert_eq!(
+            convert_text("2024-01-02", "date"),
+            Value::Date("2024-01-02".into())
+        );
+    }
+
+    #[test]
+    fn integer_in_bool_like_type_becomes_bool() {
+        assert_eq!(
+            convert(ValueRef::Integer(1), "tinyint(1) bool"),
+            Value::Bool(true)
+        );
+        assert_eq!(convert(ValueRef::Integer(0), "boolean"), Value::Bool(false));
+        assert_eq!(convert(ValueRef::Integer(1), "integer"), Value::Int(1));
+    }
 
     #[test]
     fn kind_follows_declared_type_affinity() {

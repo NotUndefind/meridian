@@ -17,8 +17,8 @@ use tokio::sync::mpsc::Sender;
 use super::{
     query_err, result_column, to_params, value, MyChannel, MySqlDriver, QUERY_INTERRUPTED,
 };
-use crate::driver::export_writes_refused;
 use crate::driver::sink::ExportSink;
+use crate::driver::{export_writes_refused, nothing_to_export};
 use crate::error::{CoreError, Result};
 use crate::model::{Column, ExportBatch, ExportSource, Value};
 use crate::sql::{select_all_projected, MySql, Projection};
@@ -184,10 +184,6 @@ async fn ensure_returns_rows(conn: &mut Conn, sql: &str) -> Result<()> {
         Err(mysql_async::Error::Server(s)) if s.code == UNSUPPORTED_PS => Ok(()),
         Err(e) => Err(export_err(e)),
     }
-}
-
-fn nothing_to_export() -> CoreError {
-    CoreError::Query("Cette instruction ne renvoie pas de lignes : rien à exporter.".into())
 }
 
 /// Comme [`query_err`], mais une instruction interrompue devient `CoreError::Cancelled` et

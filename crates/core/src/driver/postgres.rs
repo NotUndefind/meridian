@@ -17,7 +17,8 @@ use tokio_postgres::{CancelToken, Client, NoTls, Row, SimpleQueryMessage, Simple
 mod ddl;
 mod export;
 
-use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
+use super::connect::CONNECT_TIMEOUT;
+use super::{row_gone_error, Driver, PREVIEW_BYTES, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
     Change, Column, ColumnInfo, ColumnKind, ConstraintInfo, ConstraintKind, DbObject, ExportBatch,
@@ -25,20 +26,16 @@ use crate::model::{
     QueryResult, RowCount, SchemaObjects, TableRef, TableStructure, Value,
 };
 use crate::sql::{
-    build_change, count_rows, qualified_table, select_page_projected, Built, Dialect, Postgres,
-    Projection,
+    build_change, count_rows, qualified_table, select_page_projected, Built, Postgres, Projection,
 };
 use crate::store::{ConnectionConfig, SslMode};
 
-const DEFAULT_PORT: u16 = 5432;
+pub(crate) const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATABASE: &str = "postgres";
 const APPLICATION_NAME: &str = "Meridian";
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Au-delà de ce nombre de lignes estimé, `count` renvoie l'estimation du moteur.
 const ESTIMATE_THRESHOLD: f64 = 1_000_000.0;
-/// Octets montrés dans l'aperçu d'un `bytea` d'un résultat SQL.
-const RESULT_PREVIEW_BYTES: usize = 32;
 
 pub struct PostgresDriver {
     /// Paramètres de connexion, sans la base (choisie à chaque client).
@@ -270,7 +267,6 @@ fn pg_config(
         .host(host)
         .port(via.map_or(cfg.port.unwrap_or(DEFAULT_PORT), |v| v.port()))
         .application_name(APPLICATION_NAME)
-        .connect_timeout(CONNECT_TIMEOUT)
         .keepalives(true)
         // Sondes TCP après 30 s d'inactivité (2 h par défaut) : une connexion morte ne bloque pas.
         .keepalives_idle(KEEPALIVE_IDLE);
@@ -436,10 +432,6 @@ fn run_err(e: tokio_postgres::Error) -> CoreError {
 
 #[async_trait]
 impl Driver for PostgresDriver {
-    fn dialect(&self) -> &dyn Dialect {
-        &Postgres
-    }
-
     async fn databases(&self) -> Result<Vec<String>> {
         let client = self.client(&self.initial_db, Purpose::Browse).await?;
         let rows = client
@@ -844,7 +836,7 @@ impl Driver for PostgresDriver {
                 SimpleQueryMessage::Row(row) => {
                     total_rows += 1;
                     if rows.len() < keep {
-                        rows.push(result_row(&row, &types, Some(RESULT_PREVIEW_BYTES))?);
+                        rows.push(result_row(&row, &types, Some(PREVIEW_BYTES))?);
                     }
                 }
                 SimpleQueryMessage::CommandComplete(n) if columns.is_empty() => {
@@ -1528,10 +1520,7 @@ mod tests {
     #[test]
     fn bytea_preview_keeps_32_bytes() {
         assert_eq!(
-            bytea_value(
-                &format!("\\x{}", "ab".repeat(40)),
-                Some(RESULT_PREVIEW_BYTES)
-            ),
+            bytea_value(&format!("\\x{}", "ab".repeat(40)), Some(PREVIEW_BYTES)),
             Value::Bytes {
                 len: 40,
                 preview_hex: "ab".repeat(32)

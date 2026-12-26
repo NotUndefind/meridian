@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::mysql::MySqlDriver;
-use super::postgres::PostgresDriver;
+use super::mysql::{self, MySqlDriver};
+use super::postgres::{self, PostgresDriver};
 use super::sqlite::SqliteDriver;
 use super::Driver;
 use crate::error::{CoreError, Result};
@@ -68,9 +68,9 @@ pub async fn connect_with_timeout(
                 .ok_or_else(|| CoreError::Invalid("Aucun hôte n'est renseigné".into()))?
                 .to_string();
             let port = cfg.port.unwrap_or(if cfg.engine == Engine::Postgres {
-                5432
+                postgres::DEFAULT_PORT
             } else {
-                3306
+                mysql::DEFAULT_PORT
             });
             let open = async {
                 let tunnel = match &cfg.ssh {

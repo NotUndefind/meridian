@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 
 pub use value::mysql_to_value;
 
+use super::connect::CONNECT_TIMEOUT;
 use super::{row_gone_error, Driver, SELF_SIGNED_HINT};
 use crate::error::{CoreError, Result};
 use crate::model::{
@@ -29,8 +30,7 @@ use crate::sql::{
 };
 use crate::store::{ConnectionConfig, SslMode};
 
-const DEFAULT_PORT: u16 = 3306;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_PORT: u16 = 3306;
 /// Connexions du pool.
 const POOL_MAX: usize = 4;
 /// Comptages simultanés au plus : un `COUNT(*)` peut durer, il reste toujours
@@ -373,10 +373,6 @@ fn query_err(e: mysql_async::Error) -> CoreError {
 
 #[async_trait]
 impl Driver for MySqlDriver {
-    fn dialect(&self) -> &dyn Dialect {
-        &MySql
-    }
-
     async fn databases(&self) -> Result<Vec<String>> {
         let mut conn = self.conn().await?;
         let mut dbs: Vec<String> = conn.query("SHOW DATABASES").await.map_err(query_err)?;

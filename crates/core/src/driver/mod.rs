@@ -17,7 +17,6 @@ use crate::model::{
     Change, ExportBatch, ExportSource, Filter, Page, PageQuery, QueryChannel, QueryResult,
     RowCount, SchemaObjects, TableRef, TableStructure,
 };
-use crate::sql::Dialect;
 
 /// Export d'une requête qui modifierait la base. L'export relance l'instruction : un
 /// `DELETE … RETURNING` effacerait une seconde fois.
@@ -28,6 +27,14 @@ pub(crate) fn export_writes_refused() -> CoreError {
     )
 }
 
+/// Export d'une instruction sans colonnes (`CREATE`, `INSERT` sans `RETURNING`…).
+pub(crate) fn nothing_to_export() -> CoreError {
+    CoreError::Query("Cette instruction ne renvoie pas de lignes : rien à exporter.".into())
+}
+
+/// Octets montrés dans l'aperçu d'une valeur binaire.
+pub(crate) const PREVIEW_BYTES: usize = 32;
+
 /// Lignes au plus par message `ExportBatch::Rows`.
 pub const EXPORT_BATCH_ROWS: usize = 500;
 /// Lots au plus en attente entre `Driver::export` et l'écriture du fichier.
@@ -36,7 +43,6 @@ pub const EXPORT_CHANNEL_CAPACITY: usize = 8;
 /// Accès à un moteur de base de données, indépendant du moteur.
 #[async_trait]
 pub trait Driver: Send + Sync {
-    fn dialect(&self) -> &dyn Dialect;
     async fn databases(&self) -> Result<Vec<String>>;
     async fn objects(&self, database: &str) -> Result<Vec<SchemaObjects>>;
     async fn page(&self, q: &PageQuery) -> Result<Page>;

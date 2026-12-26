@@ -4,7 +4,7 @@ use rusqlite::{Connection, Statement};
 use tokio::sync::mpsc::Sender;
 
 use super::{convert_full, prepare_single, result_columns, run_err, table_columns};
-use crate::driver::{export_writes_refused, EXPORT_BATCH_ROWS};
+use crate::driver::{export_writes_refused, nothing_to_export, EXPORT_BATCH_ROWS};
 use crate::error::{CoreError, Result};
 use crate::model::{Column, ExportBatch, ExportSource, Value};
 use crate::sql::{select_all, Param, Sqlite};
@@ -62,9 +62,7 @@ fn prepare<'c>(
             let stmt = prepare_single(conn, sql)?;
             let columns = result_columns(&stmt);
             if columns.is_empty() {
-                return Err(CoreError::Query(
-                    "Cette instruction ne renvoie pas de lignes : rien à exporter.".into(),
-                ));
+                return Err(nothing_to_export());
             }
             // Refusée avant toute exécution : `DELETE … RETURNING` renvoie des lignes.
             if !stmt.readonly() {

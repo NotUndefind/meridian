@@ -5,12 +5,11 @@ use std::fmt::Write;
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::{Column, Value as My};
 
+use crate::driver::PREVIEW_BYTES;
 use crate::model::{ColumnKind, Value};
 
 /// Jeu de caractères `binary` : données brutes, pas du texte.
 const BINARY_CHARSET: u16 = 63;
-/// Octets montrés par l'aperçu d'une valeur binaire d'un résultat SQL.
-pub(super) const PREVIEW_BYTES: usize = 32;
 
 /// Vrai pour les colonnes lues en aperçu (taille + premiers octets) :
 /// chaînes et BLOB de jeu `binary`, BIT, GEOMETRY.

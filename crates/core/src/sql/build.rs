@@ -133,7 +133,7 @@ pub enum Projection {
     BytesFull,
 }
 
-const PREVIEW_BYTES: u32 = 32;
+const PREVIEW_BYTES: u32 = crate::driver::PREVIEW_BYTES as u32;
 const TABLE_ALIAS: &str = "_t";
 
 /// Comme [`select_page`], mais chaque colonne `i` est lue sous l'alias `_m{i}`
